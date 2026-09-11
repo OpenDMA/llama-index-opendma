@@ -15,8 +15,8 @@ and native search results are returned as `NodeWithScore` objects.
 A convenient ToolSpec allows agentic applications to browse through complex
 repository layouts to retrieve information.
 
-See our [examples](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/examples/README.md)
-and [tutorials](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/tutorials/README.md)
+See our [examples](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/examples/README.md)
+and [tutorials](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/tutorials/README.md)
 to learn how to build RAG pipelines and tool-calling agents.
 
 ## Features
@@ -114,9 +114,9 @@ print(response)
 
 ## Documentation
 
-- [Tutorials](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/tutorials/README.md)
-- [Documentation](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/README.md)
-- [Examples](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/examples/README.md)
+- [Tutorials](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/tutorials/README.md)
+- [Documentation](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/README.md)
+- [Examples](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/examples/README.md)
 
 ## Development
 

@@ -30,6 +30,6 @@ pip install llama-index-readers-file
 
 ## Documentation
 
-- [Tutorials](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/tutorials/README.md)
-- [Documentation](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/README.md)
-- [Examples](https://github.com/OpenDMA/llama-index-opendma/tree/main/docs/examples/README.md)
+- [Tutorials](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/tutorials/README.md)
+- [Documentation](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/README.md)
+- [Examples](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/examples/README.md)
