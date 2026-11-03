@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 from typing import Any
+from xml.etree import ElementTree
 
 import pytest
 from llama_index.core.schema import (
@@ -19,6 +20,7 @@ from llama_index.retrievers.opendma import (
     AlfrescoRetriever,
     DocumentumRetriever,
     FileNetP8Retriever,
+    MatchMode,
     OnBaseRetriever,
     OpenDMARetriever,
 )
@@ -149,16 +151,200 @@ def node_texts(nodes: list[NodeWithScore]) -> list[str]:
     return [node.node.get_content() for node in nodes]
 
 
+@pytest.mark.parametrize(
+    ("retriever_type", "expected"),
+    [
+        (
+            RecordingAlfrescoRetriever,
+            {
+                MatchMode.ANY: '(TEXT:"website" OR TEXT:"design")',
+                MatchMode.ALL: '(TEXT:"website" AND TEXT:"design")',
+                MatchMode.PHRASE: 'TEXT:"website design"',
+            },
+        ),
+        (
+            RecordingFileNetP8Retriever,
+            {
+                MatchMode.ANY: "CONTAINS(d.*, 'website OR design')",
+                MatchMode.ALL: "CONTAINS(d.*, 'website AND design')",
+                MatchMode.PHRASE: """CONTAINS(d.*, '"website design"')""",
+            },
+        ),
+        (
+            RecordingDocumentumRetriever,
+            {
+                MatchMode.ANY: "CONTAINS 'website' OR 'design'",
+                MatchMode.ALL: "CONTAINS 'website' AND 'design'",
+                MatchMode.PHRASE: """CONTAINS '"website design"'""",
+            },
+        ),
+        (
+            RecordingOnBaseRetriever,
+            {
+                MatchMode.ANY: '"website" OR "design"',
+                MatchMode.ALL: '"website" AND "design"',
+                MatchMode.PHRASE: '"website design"',
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize("match_mode", list(MatchMode))
+def test_matching_modes_in_sync_and_async_search(
+    retriever_type: Any, expected: dict[MatchMode, str], match_mode: MatchMode
+) -> None:
+    retriever = retriever_type(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+        match_mode=match_mode,
+        transformations=[],
+    )
+    documents = retriever.retrieve("  website\t design\n")
+    query = retriever.created_query
+    if isinstance(retriever, OnBaseRetriever):
+        assert (
+            ElementTree.fromstring(query).findtext("FullTextSearchString") == expected[match_mode]
+        )
+    else:
+        assert expected[match_mode] in query
+    assert node_texts(asyncio.run(retriever.aretrieve("  website\t design\n"))) == node_texts(
+        documents
+    )
+    assert retriever.created_query == query
+
+
+def test_documentum_phrase_rejects_embedded_quotes() -> None:
+    retriever = RecordingDocumentumRetriever(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+        match_mode=MatchMode.PHRASE,
+        transformations=[],
+    )
+    with pytest.raises(ValueError):
+        retriever.retrieve('website "design"')
+    assert retriever.created_query is None
+
+
+def test_filenet_phrase_escapes_search_syntax_and_sql() -> None:
+    retriever = RecordingFileNetP8Retriever(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+        match_mode=MatchMode.PHRASE,
+        transformations=[],
+    )
+    retriever.retrieve("""owner's "design"?""")
+    assert """'"owner''s \\"design\\"\\?"'""" in (retriever.created_query or "")
+
+
+def test_documentum_phrase_escapes_apostrophes() -> None:
+    retriever = RecordingDocumentumRetriever(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+        match_mode=MatchMode.PHRASE,
+        transformations=[],
+    )
+    retriever.retrieve("owner's design")
+    assert """CONTAINS '"owner''s design"'""" in (retriever.created_query or "")
+
+
+def test_onbase_phrase_preserves_text_through_xml_encoding() -> None:
+    retriever = RecordingOnBaseRetriever(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+        match_mode=MatchMode.PHRASE,
+        transformations=[],
+    )
+    retriever.retrieve("research & <development>")
+    root = ElementTree.fromstring(retriever.created_query or "")
+    assert root.findtext("FullTextSearchString") == '"research & <development>"'
+
+
+@pytest.mark.parametrize("match_mode", list(MatchMode))
+@pytest.mark.parametrize(
+    ("query", "terms"),
+    [
+        ("research OR development", ["research", "OR", "development"]),
+        ("research AND development", ["research", "AND", "development"]),
+        ("research NOT development", ["research", "NOT", "development"]),
+        ('"website design"', ["website", "design"]),
+        ("""owner's "website" design""", ["owners", "website", "design"]),
+        ("research & <development>", ["research", "&", "<development>"]),
+    ],
+)
+def test_onbase_quotes_filtered_input(match_mode: MatchMode, query: str, terms: list[str]) -> None:
+    retriever = RecordingOnBaseRetriever(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="OnBase",
+        transformations=[],
+        match_mode=match_mode,
+    )
+    retriever.retrieve(query)
+    root = ElementTree.fromstring(retriever.created_query or "")
+    if match_mode == MatchMode.PHRASE:
+        expected = '"' + " ".join(terms) + '"'
+    else:
+        operator = " OR " if match_mode == MatchMode.ANY else " AND "
+        expected = operator.join(f'"{term}"' for term in terms)
+    assert root.findtext("FullTextSearchString") == expected
+
+
+@pytest.mark.parametrize("match_mode", list(MatchMode))
+@pytest.mark.parametrize("query", ["  \n\t  ", """ ' "" ' """])
+def test_onbase_rejects_empty_filtered_input(match_mode: MatchMode, query: str) -> None:
+    retriever = RecordingOnBaseRetriever(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="OnBase",
+        match_mode=match_mode,
+    )
+    with pytest.raises(ValueError, match="query must not be empty"):
+        retriever.retrieve(query)
+    assert retriever.created_query is None
+
+
+@pytest.mark.parametrize(
+    "retriever_type",
+    [OpenDMARetriever, AlfrescoRetriever, FileNetP8Retriever, DocumentumRetriever, OnBaseRetriever],
+)
+def test_match_mode_validation(retriever_type: type[OpenDMARetriever]) -> None:
+    kwargs: dict[str, Any] = {
+        "endpoint": "http://localhost/opendma",
+        "username": "ignored",
+        "password": "ignored",
+        "repository_id": "test",
+        "query_language": "test:query",
+    }
+    assert retriever_type(**kwargs).match_mode == MatchMode.ANY
+    for mode in MatchMode:
+        assert retriever_type(**kwargs, match_mode=mode.value).match_mode == mode  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        retriever_type(**kwargs, match_mode="invalid")  # type: ignore[arg-type]
+
+
 class TestOpenDMARetriever:
     """Test cases for OpenDMARetriever."""
 
-    def test_retrieve_passes_query_through_unchanged(self) -> None:
+    @pytest.mark.parametrize("match_mode", list(MatchMode))
+    def test_retrieve_passes_query_through_unchanged(self, match_mode: MatchMode) -> None:
         retriever = RecordingOpenDMARetriever(
             endpoint="http://localhost:8080/opendma",
             username="ignored",
             password="ignored",
             repository_id="sample-repo",
             query_language="test:test-query-language",
+            match_mode=match_mode,
             transformations=[],
         )
 
@@ -291,7 +477,7 @@ class TestAlfrescoRetriever:
 
         assert retriever.repository_id == "Alfresco"
         assert retriever.query_language == "alfresco:afts"
-        assert retriever.created_query == 'TEXT:"website design"'
+        assert retriever.created_query == '(TEXT:"website" OR TEXT:"design")'
 
     def test_retrieve_respects_inherited_similarity_top_k(self) -> None:
         retriever = RecordingAlfrescoRetriever(
@@ -314,26 +500,34 @@ class TestAlfrescoRetriever:
             username="admin",
             password="admin",
             transformations=[],
+            match_mode=MatchMode.PHRASE,
         )
 
         retriever.retrieve(r'website "design" \ localisation')
 
         assert retriever.created_query == r'TEXT:"website \"design\" \\ localisation"'
 
-    def test_retrieve_adds_site_filter(self) -> None:
+    @pytest.mark.parametrize(
+        ("match_mode", "expression"),
+        [
+            (MatchMode.ANY, '(TEXT:"website" OR TEXT:"design")'),
+            (MatchMode.ALL, '(TEXT:"website" AND TEXT:"design")'),
+            (MatchMode.PHRASE, 'TEXT:"website design"'),
+        ],
+    )
+    def test_retrieve_adds_site_filter(self, match_mode: MatchMode, expression: str) -> None:
         retriever = RecordingAlfrescoRetriever(
             endpoint="http://localhost:7070/opendma/alf",
             username="admin",
             password="admin",
             transformations=[],
             sites=["swsdp", "engineering"],
+            match_mode=match_mode,
         )
 
         retriever.retrieve("website design")
 
-        assert retriever.created_query == (
-            'TEXT:"website design" AND (SITE:"swsdp" OR SITE:"engineering")'
-        )
+        assert retriever.created_query == (expression + ' AND (SITE:"swsdp" OR SITE:"engineering")')
 
     def test_retrieve_rejects_empty_query(self) -> None:
         retriever = RecordingAlfrescoRetriever(
@@ -490,7 +684,7 @@ class TestOnBaseRetriever:
         retriever.retrieve("foo bar")
 
         assert retriever.query_language == "onbase:DocumentQuery"
-        assert "<FullTextSearchString>foo OR bar</FullTextSearchString>" in (
+        assert '<FullTextSearchString>"foo" OR "bar"</FullTextSearchString>' in (
             retriever.created_query or ""
         )
         assert "<TextSearchType>2</TextSearchType>" in (retriever.created_query or "")
@@ -506,7 +700,7 @@ class TestOnBaseRetriever:
 
         retriever.retrieve("<test foo bar")
 
-        assert "<FullTextSearchString>&lt;test OR foo OR bar</FullTextSearchString>" in (
+        assert '<FullTextSearchString>"&lt;test" OR "foo" OR "bar"</FullTextSearchString>' in (
             retriever.created_query or ""
         )
 

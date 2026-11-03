@@ -6,6 +6,7 @@ from llama_index.retrievers.opendma.base import (
     AlfrescoRetriever,
     DocumentumRetriever,
     FileNetP8Retriever,
+    MatchMode,
     OnBaseRetriever,
     OpenDMARetriever,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "AlfrescoRetriever",
     "DocumentumRetriever",
     "FileNetP8Retriever",
+    "MatchMode",
     "OnBaseRetriever",
     "OpenDMARetriever",
 ]

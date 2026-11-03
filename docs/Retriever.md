@@ -93,11 +93,57 @@ Optional arguments:
   nodes
 - `similarity_top_k`: maximum number of LlamaIndex `NodeWithScore` objects to
   return
+- `match_mode`: `MatchMode.ANY` (default), `MatchMode.ALL`, or
+  `MatchMode.PHRASE`; applies to the specialized full-text retrievers only
 - `raise_on_error`: raise exceptions while retrieving or transforming individual
   documents instead of continuing
 - `metadata_fn`: optional callable for adding custom metadata
 - `callback_manager`: optional LlamaIndex callback manager
 - `verbose`: enable verbose retriever output
+
+## Matching Modes
+
+All specialized retrievers accept a `MatchMode` enum:
+
+```python
+from llama_index.retrievers.opendma import AlfrescoRetriever, MatchMode
+
+retriever = AlfrescoRetriever(
+    endpoint="http://localhost:7070/opendma/alf",
+    username="admin",
+    password="admin",
+    sites=["swsdp"],
+    match_mode=MatchMode.PHRASE,
+)
+nodes = retriever.retrieve("website design")
+```
+
+- `ANY`: match at least one input term.
+- `ALL`: match all input terms, regardless of order.
+- `PHRASE`: search for the input as an ordered phrase using the repository's
+  full-text search engine.
+
+Tokenization, case handling, and stopword behavior depend on the repository.
+Phrase matching for Alfresco targets Alfresco Search Enterprise.
+Documentum phrase searches reject input containing double quotes
+because an escape syntax for embedded quotes is not supported by this integration.
+Pass the phrase without surrounding quotes; the retriever adds them.
+OnBase removes single and double quotes from the input before building the query.
+For `ANY` and `ALL`, each keyword is enclosed in double quotes before joining
+with the selected operator. For `PHRASE`, the entire input is quoted.
+For example, `research OR development` in `ALL` mode becomes
+`"research" AND "OR" AND "development"`. Apostrophes are removed as well:
+`owner's` becomes `owners`. Input that is empty after filtering is rejected.
+
+The generic `OpenDMARetriever` ignores `match_mode` and always passes the raw
+query through unchanged. The retriever preserves repository result order and
+does not independently rerank the returned nodes. Changing the matching mode
+can change the repository's relevance scores and result ordering.
+Returned `NodeWithScore` objects continue to have `score=None`.
+
+The default for Alfresco is now `MatchMode.ANY`, replacing the previous
+whole-input quoted query. Set `MatchMode.PHRASE` to retain that query behavior.
+The other specialized retrievers continue to default to OR-connected terms.
 
 ## AlfrescoRetriever
 

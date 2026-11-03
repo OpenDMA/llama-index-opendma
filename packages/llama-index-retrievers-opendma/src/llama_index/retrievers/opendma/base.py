@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from enum import Enum
 from html import escape as escape_xml_text
 from typing import Any
 
@@ -15,12 +16,23 @@ from llama_index.core.schema import BaseNode, NodeWithScore, QueryBundle, Transf
 from llama_index.readers.opendma import AlfrescoReader, OpenDMAReader
 
 
+class MatchMode(str, Enum):
+    """Full-text matching semantics, subject to repository text analysis."""
+
+    ANY = "any"
+    ALL = "all"
+    PHRASE = "phrase"
+
+
 class OpenDMARetriever(BaseRetriever):
     """Retrieve LlamaIndex nodes from OpenDMA search results.
 
     The generic retriever passes the input string through unchanged as the
     OpenDMA query. Vendor-specific subclasses can override ``_build_query`` to
     construct safe repository-specific queries from natural-language input.
+
+    ``match_mode`` defaults to ``MatchMode.ANY`` and controls specialized
+    full-text retrievers only; raw query passthrough ignores it.
     """
 
     def __init__(
@@ -41,6 +53,7 @@ class OpenDMARetriever(BaseRetriever):
         object_map: dict[Any, Any] | None = None,
         objects: list[Any] | None = None,
         verbose: bool = False,
+        match_mode: MatchMode = MatchMode.ANY,
     ) -> None:
         """Initialise the OpenDMA retriever."""
         if similarity_top_k is not None and similarity_top_k <= 0:
@@ -58,6 +71,7 @@ class OpenDMARetriever(BaseRetriever):
         self.password = password
         self.repository_id = repository_id
         self.query_language = query_language
+        self.match_mode = MatchMode(match_mode)
         self.file_extractor_per_mimetype = file_extractor_per_mimetype
         self.transformations = transformations
         self.similarity_top_k = similarity_top_k
@@ -170,6 +184,7 @@ class AlfrescoRetriever(OpenDMARetriever):
         object_map: dict[Any, Any] | None = None,
         objects: list[Any] | None = None,
         verbose: bool = False,
+        match_mode: MatchMode = MatchMode.ANY,
     ) -> None:
         """Initialise the Alfresco retriever."""
         if sites is not None:
@@ -193,6 +208,7 @@ class AlfrescoRetriever(OpenDMARetriever):
             object_map=object_map,
             objects=objects,
             verbose=verbose,
+            match_mode=match_mode,
         )
         self.sites = sites
 
@@ -201,7 +217,12 @@ class AlfrescoRetriever(OpenDMARetriever):
         if not normalized_query:
             raise ValueError("query must not be empty")
 
-        afts_query = f'TEXT:"{self._escape_afts_phrase(normalized_query)}"'
+        if self.match_mode == MatchMode.PHRASE:
+            afts_query = f'TEXT:"{self._escape_afts_phrase(normalized_query)}"'
+        else:
+            operator = " OR " if self.match_mode == MatchMode.ANY else " AND "
+            terms = [f'TEXT:"{self._escape_afts_phrase(word)}"' for word in _split_words(query)]
+            afts_query = "(" + operator.join(terms) + ")"
         if self.sites:
             site_filters = [f'SITE:"{site}"' for site in self.sites]
             afts_query += " AND (" + " OR ".join(site_filters) + ")"
@@ -215,8 +236,7 @@ class AlfrescoRetriever(OpenDMARetriever):
 class FileNetP8Retriever(OpenDMARetriever):
     """Retrieve LlamaIndex nodes from FileNet P8 via OpenDMA full-text SQL search.
 
-    The input string is split into words. The escaped words are joined with
-    ``OR`` and used in a FileNet P8 content search query.
+    The input is matched using ``match_mode`` in a FileNet P8 content search query.
     """
 
     def __init__(
@@ -237,6 +257,7 @@ class FileNetP8Retriever(OpenDMARetriever):
         object_map: dict[Any, Any] | None = None,
         objects: list[Any] | None = None,
         verbose: bool = False,
+        match_mode: MatchMode = MatchMode.ANY,
     ) -> None:
         """Initialise the FileNet P8 retriever."""
         super().__init__(
@@ -256,6 +277,7 @@ class FileNetP8Retriever(OpenDMARetriever):
             object_map=object_map,
             objects=objects,
             verbose=verbose,
+            match_mode=match_mode,
         )
 
     def _build_query(self, query: str) -> str:
@@ -263,7 +285,15 @@ class FileNetP8Retriever(OpenDMARetriever):
         if not words:
             raise ValueError("query must not be empty")
 
-        content_query = " OR ".join(self._escape_content_search_word(word) for word in words)
+        if self.match_mode == MatchMode.PHRASE:
+            phrase = "".join(
+                f"\\{character}" if character in '*?"\\' else character
+                for character in " ".join(words)
+            )
+            content_query = f'"{phrase}"'
+        else:
+            operator = " OR " if self.match_mode == MatchMode.ANY else " AND "
+            content_query = operator.join(self._escape_content_search_word(word) for word in words)
         content_query = self._escape_sql_string_literal(content_query)
         return (
             "SELECT d.This FROM Document d "
@@ -285,8 +315,7 @@ class FileNetP8Retriever(OpenDMARetriever):
 class DocumentumRetriever(OpenDMARetriever):
     """Retrieve LlamaIndex nodes from Documentum via OpenDMA DQL full-text search.
 
-    The input string is split into words. The escaped words are joined with
-    ``OR`` and used in a DQL ``SEARCH DOCUMENT CONTAINS`` clause.
+    The input is matched using ``match_mode`` in a DQL ``SEARCH DOCUMENT CONTAINS`` clause.
     """
 
     def __init__(
@@ -307,6 +336,7 @@ class DocumentumRetriever(OpenDMARetriever):
         object_map: dict[Any, Any] | None = None,
         objects: list[Any] | None = None,
         verbose: bool = False,
+        match_mode: MatchMode = MatchMode.ANY,
     ) -> None:
         """Initialise the Documentum retriever."""
         super().__init__(
@@ -326,6 +356,7 @@ class DocumentumRetriever(OpenDMARetriever):
             object_map=object_map,
             objects=objects,
             verbose=verbose,
+            match_mode=match_mode,
         )
 
     def _build_query(self, query: str) -> str:
@@ -333,7 +364,14 @@ class DocumentumRetriever(OpenDMARetriever):
         if not words:
             raise ValueError("query must not be empty")
 
-        content_query = " OR ".join(f"'{self._escape_dql_string_literal(word)}'" for word in words)
+        if self.match_mode == MatchMode.PHRASE:
+            phrase = _quote_search_phrase(" ".join(words))
+            content_query = f"'{self._escape_dql_string_literal(phrase)}'"
+        else:
+            operator = " OR " if self.match_mode == MatchMode.ANY else " AND "
+            content_query = operator.join(
+                f"'{self._escape_dql_string_literal(word)}'" for word in words
+            )
         return f"SELECT * FROM dm_document SEARCH DOCUMENT CONTAINS {content_query}"
 
     def _escape_dql_string_literal(self, value: str) -> str:
@@ -343,8 +381,9 @@ class DocumentumRetriever(OpenDMARetriever):
 class OnBaseRetriever(OpenDMARetriever):
     """Retrieve LlamaIndex nodes from OnBase via OpenDMA DocumentQuery search.
 
-    The input string is split into words. The words are joined with ``OR`` and
-    inserted into the ``FullTextSearchString`` element.
+    The input is matched using ``match_mode`` in the ``FullTextSearchString`` element.
+    Single and double quotes are removed from the input. ANY and ALL quote
+    each keyword; PHRASE quotes the entire input.
     """
 
     def __init__(
@@ -365,6 +404,7 @@ class OnBaseRetriever(OpenDMARetriever):
         object_map: dict[Any, Any] | None = None,
         objects: list[Any] | None = None,
         verbose: bool = False,
+        match_mode: MatchMode = MatchMode.ANY,
     ) -> None:
         """Initialise the OnBase retriever."""
         super().__init__(
@@ -384,14 +424,20 @@ class OnBaseRetriever(OpenDMARetriever):
             object_map=object_map,
             objects=objects,
             verbose=verbose,
+            match_mode=match_mode,
         )
 
     def _build_query(self, query: str) -> str:
-        words = _split_words(query)
+        words = _split_words(query.replace('"', "").replace("'", ""))
         if not words:
             raise ValueError("query must not be empty")
 
-        full_text_query = escape_xml_text(" OR ".join(words), quote=False)
+        if self.match_mode == MatchMode.PHRASE:
+            content_query = _quote_search_phrase(" ".join(words))
+        else:
+            operator = " OR " if self.match_mode == MatchMode.ANY else " AND "
+            content_query = operator.join(f'"{word}"' for word in words)
+        full_text_query = escape_xml_text(content_query, quote=False)
         return (
             "<DocumentQuery>"
             '<CustomQueries isList="true"></CustomQueries>'
@@ -413,3 +459,10 @@ class OnBaseRetriever(OpenDMARetriever):
 
 def _split_words(query: str) -> list[str]:
     return re.sub(r"\s+", " ", query).strip().split()
+
+
+def _quote_search_phrase(value: str) -> str:
+    # These search grammars do not provide a verified escape for embedded quotes.
+    if '"' in value:
+        raise ValueError("Phrase searches on this platform cannot contain double quotes")
+    return f'"{value}"'
