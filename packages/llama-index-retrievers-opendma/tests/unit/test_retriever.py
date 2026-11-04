@@ -49,17 +49,20 @@ class RecordingOpenDMARetriever(OpenDMARetriever):
     """Retriever test double that records the query passed to reader creation."""
 
     created_query: str | None
+    created_query_language: str | None
     document_count: int
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.created_query = None
+        self.created_query_language = None
         self.document_count = document_count
         self.yielded_documents = 0
 
-    def _create_reader(self, query: str) -> RecordingReader:  # type: ignore[override]
+    def _create_reader(self, query: str, query_language: str) -> RecordingReader:  # type: ignore[override]
         self.created_query = query
+        self.created_query_language = query_language
         return RecordingReader(self)
 
 
@@ -67,17 +70,20 @@ class RecordingAlfrescoRetriever(AlfrescoRetriever):
     """Alfresco retriever test double that records the generated AFTS query."""
 
     created_query: str | None
+    created_query_language: str | None
     document_count: int
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.created_query = None
+        self.created_query_language = None
         self.document_count = document_count
         self.yielded_documents = 0
 
-    def _create_reader(self, query: str) -> RecordingReader:  # type: ignore[override]
+    def _create_reader(self, query: str, query_language: str) -> RecordingReader:  # type: ignore[override]
         self.created_query = query
+        self.created_query_language = query_language
         return RecordingReader(self)
 
 
@@ -85,17 +91,20 @@ class RecordingFileNetP8Retriever(FileNetP8Retriever):
     """FileNet P8 retriever test double that records the generated SQL query."""
 
     created_query: str | None
+    created_query_language: str | None
     document_count: int
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.created_query = None
+        self.created_query_language = None
         self.document_count = document_count
         self.yielded_documents = 0
 
-    def _create_reader(self, query: str) -> RecordingReader:  # type: ignore[override]
+    def _create_reader(self, query: str, query_language: str) -> RecordingReader:  # type: ignore[override]
         self.created_query = query
+        self.created_query_language = query_language
         return RecordingReader(self)
 
 
@@ -103,17 +112,20 @@ class RecordingDocumentumRetriever(DocumentumRetriever):
     """Documentum retriever test double that records the generated DQL query."""
 
     created_query: str | None
+    created_query_language: str | None
     document_count: int
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.created_query = None
+        self.created_query_language = None
         self.document_count = document_count
         self.yielded_documents = 0
 
-    def _create_reader(self, query: str) -> RecordingReader:  # type: ignore[override]
+    def _create_reader(self, query: str, query_language: str) -> RecordingReader:  # type: ignore[override]
         self.created_query = query
+        self.created_query_language = query_language
         return RecordingReader(self)
 
 
@@ -121,17 +133,20 @@ class RecordingOnBaseRetriever(OnBaseRetriever):
     """OnBase retriever test double that records the generated XML query."""
 
     created_query: str | None
+    created_query_language: str | None
     document_count: int
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.created_query = None
+        self.created_query_language = None
         self.document_count = document_count
         self.yielded_documents = 0
 
-    def _create_reader(self, query: str) -> RecordingReader:  # type: ignore[override]
+    def _create_reader(self, query: str, query_language: str) -> RecordingReader:  # type: ignore[override]
         self.created_query = query
+        self.created_query_language = query_language
         return RecordingReader(self)
 
 
@@ -333,6 +348,91 @@ def test_match_mode_validation(retriever_type: type[OpenDMARetriever]) -> None:
         retriever_type(**kwargs, match_mode="invalid")  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("retriever_type", "platform_language"),
+    [
+        (RecordingOpenDMARetriever, "custom:query"),
+        (RecordingAlfrescoRetriever, "alfresco:afts"),
+        (RecordingFileNetP8Retriever, "filenetp8:sql"),
+        (RecordingDocumentumRetriever, "dctm:dql"),
+        (RecordingOnBaseRetriever, "onbase:DocumentQuery"),
+    ],
+)
+@pytest.mark.parametrize("use_custom_language", [False, True])
+def test_explicit_language_preserves_raw_query(
+    retriever_type: Any,
+    platform_language: str,
+    use_custom_language: bool,
+) -> None:
+    selected_language = "custom:query" if use_custom_language else platform_language
+    options = {"sites": ["swsdp"]} if retriever_type is RecordingAlfrescoRetriever else {}
+    retriever = retriever_type(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+        query_language=selected_language,
+        match_mode=MatchMode.PHRASE,
+        transformations=[],
+        **options,
+    )
+    raw_query = """  SELECT *\nWHERE title = 'a "quoted" value'  """
+
+    sync_nodes = retriever.retrieve(raw_query)
+    assert retriever.created_query == raw_query
+    assert retriever.created_query_language == selected_language
+
+    async_nodes = asyncio.run(retriever.aretrieve(raw_query))
+    assert node_texts(async_nodes) == node_texts(sync_nodes)
+    assert retriever.created_query == raw_query
+    assert retriever.created_query_language == selected_language
+
+
+@pytest.mark.parametrize(
+    ("retriever_type", "platform_language"),
+    [
+        (RecordingAlfrescoRetriever, "alfresco:afts"),
+        (RecordingFileNetP8Retriever, "filenetp8:sql"),
+        (RecordingDocumentumRetriever, "dctm:dql"),
+        (RecordingOnBaseRetriever, "onbase:DocumentQuery"),
+    ],
+)
+def test_generated_query_uses_platform_language(
+    retriever_type: Any,
+    platform_language: str,
+) -> None:
+    retriever = retriever_type(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+        transformations=[],
+    )
+
+    retriever.retrieve("website design")
+    assert retriever.created_query != "website design"
+    assert retriever.created_query_language == platform_language
+
+    asyncio.run(retriever.aretrieve("website design"))
+    assert retriever.created_query_language == platform_language
+
+
+def test_generic_retriever_requires_query_language_on_retrieval() -> None:
+    retriever = RecordingOpenDMARetriever(
+        endpoint="http://localhost/opendma",
+        username="ignored",
+        password="ignored",
+        repository_id="test",
+    )
+
+    with pytest.raises(NotImplementedError, match="does not know how to create"):
+        retriever.retrieve("website design")
+    with pytest.raises(NotImplementedError, match="does not know how to create"):
+        asyncio.run(retriever.aretrieve("website design"))
+    assert retriever.created_query is None
+    assert retriever.created_query_language is None
+
+
 class TestOpenDMARetriever:
     """Test cases for OpenDMARetriever."""
 
@@ -476,7 +576,8 @@ class TestAlfrescoRetriever:
         retriever.retrieve("website design")
 
         assert retriever.repository_id == "Alfresco"
-        assert retriever.query_language == "alfresco:afts"
+        assert retriever.query_language is None
+        assert retriever.created_query_language == "alfresco:afts"
         assert retriever.created_query == '(TEXT:"website" OR TEXT:"design")'
 
     def test_retrieve_respects_inherited_similarity_top_k(self) -> None:
@@ -585,7 +686,8 @@ class TestFileNetP8Retriever:
 
         retriever.retrieve("foo bar")
 
-        assert retriever.query_language == "filenetp8:sql"
+        assert retriever.query_language is None
+        assert retriever.created_query_language == "filenetp8:sql"
         assert retriever.created_query == (
             "SELECT d.This FROM Document d "
             "INNER JOIN ContentSearch cs ON d.This = cs.QueriedObject "
@@ -636,7 +738,8 @@ class TestDocumentumRetriever:
 
         retriever.retrieve("foo bar")
 
-        assert retriever.query_language == "dctm:dql"
+        assert retriever.query_language is None
+        assert retriever.created_query_language == "dctm:dql"
         assert retriever.created_query == (
             "SELECT * FROM dm_document SEARCH DOCUMENT CONTAINS 'foo' OR 'bar'"
         )
@@ -683,7 +786,8 @@ class TestOnBaseRetriever:
 
         retriever.retrieve("foo bar")
 
-        assert retriever.query_language == "onbase:DocumentQuery"
+        assert retriever.query_language is None
+        assert retriever.created_query_language == "onbase:DocumentQuery"
         assert '<FullTextSearchString>"foo" OR "bar"</FullTextSearchString>' in (
             retriever.created_query or ""
         )

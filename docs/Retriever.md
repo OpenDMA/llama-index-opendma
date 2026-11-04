@@ -80,10 +80,12 @@ Required constructor arguments:
 - `username`: username for authentication
 - `password`: password for authentication
 - `repository_id`: ID of the OpenDMA repository
-- `query_language`: query language used to execute the input query
 
 Optional arguments:
 
+- `query_language`: defaults to `None` for platform-specific query construction.
+  Set a language to pass the input query through unchanged. The generic
+  `OpenDMARetriever` requires an explicit language when retrieving.
 - `include_no_content`: include documents without content as empty documents
 - `include_unhandled_content`: include documents with unsupported MIME types as
   empty documents
@@ -101,9 +103,25 @@ Optional arguments:
 - `callback_manager`: optional LlamaIndex callback manager
 - `verbose`: enable verbose retriever output
 
+## Query Languages
+
+With `query_language=None` (the default), specialized retrievers construct a
+full-text query using their fixed platform language. The generic
+`OpenDMARetriever` cannot construct queries and raises `NotImplementedError`
+on retrieval unless an explicit language is configured.
+
+Setting `query_language` selects raw-query mode on every retriever, including
+specialized ones. The query is passed through unchanged using that language;
+`match_mode` and generated query restrictions such as Alfresco `sites` are not
+applied. Include any restrictions directly in the raw query.
+
+Existing callers that explicitly set the platform's language while supplying
+plain search text should remove that argument to retain query construction.
+
 ## Matching Modes
 
-All specialized retrievers accept a `MatchMode` enum:
+All specialized retrievers accept a `MatchMode` enum for generated queries
+(`query_language=None`):
 
 ```python
 from llama_index.retrievers.opendma import AlfrescoRetriever, MatchMode
@@ -135,10 +153,10 @@ For example, `research OR development` in `ALL` mode becomes
 `"research" AND "OR" AND "development"`. Apostrophes are removed as well:
 `owner's` becomes `owners`. Input that is empty after filtering is rejected.
 
-The generic `OpenDMARetriever` ignores `match_mode` and always passes the raw
-query through unchanged. The retriever preserves repository result order and
-does not independently rerank the returned nodes. Changing the matching mode
-can change the repository's relevance scores and result ordering.
+In raw-query mode, every retriever ignores `match_mode` and passes the query
+through unchanged. The retriever preserves repository result order and does not
+independently rerank the returned nodes. Changing the matching mode can change
+the repository's relevance scores and result ordering in generated mode.
 Returned `NodeWithScore` objects continue to have `score=None`.
 
 The default for Alfresco is now `MatchMode.ANY`, replacing the previous
@@ -164,15 +182,16 @@ retriever = AlfrescoRetriever(
 nodes = retriever.retrieve("website design")
 ```
 
-When `sites` is set, retrieval is restricted to the matching Alfresco site short
-names.
+When `query_language=None` and `sites` is set, the generated AFTS query is
+restricted to the matching Alfresco site short names. In raw-query mode, include
+any site restriction directly in the query.
 
 `AlfrescoRetriever` supports the same options as `OpenDMARetriever`, with these
 defaults and additions:
 
 - `repository_id="Alfresco"`
-- `query_language="alfresco:afts"`
-- `sites`: optional Alfresco site short names used to restrict retrieval
+- Generated query language: `alfresco:afts` when `query_language=None`
+- `sites`: optional Alfresco site short names used to restrict generated queries
 
 ## FileNetP8Retriever
 
@@ -197,7 +216,7 @@ nodes = retriever.retrieve("contract invoice")
 `FileNetP8Retriever` supports the same options as `OpenDMARetriever`, with this
 default:
 
-- `query_language="filenetp8:sql"`
+- Generated query language: `filenetp8:sql` when `query_language=None`
 
 ## DocumentumRetriever
 
@@ -221,7 +240,7 @@ nodes = retriever.retrieve("contract invoice")
 `DocumentumRetriever` supports the same options as `OpenDMARetriever`, with this
 default:
 
-- `query_language="dctm:dql"`
+- Generated query language: `dctm:dql` when `query_language=None`
 
 ## OnBaseRetriever
 
@@ -245,7 +264,7 @@ nodes = retriever.retrieve("contract invoice")
 `OnBaseRetriever` supports the same options as `OpenDMARetriever`, with this
 default:
 
-- `query_language="onbase:DocumentQuery"`
+- Generated query language: `onbase:DocumentQuery` when `query_language=None`
 
 ## Examples
 

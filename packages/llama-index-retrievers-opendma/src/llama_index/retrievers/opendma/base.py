@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from enum import Enum
 from html import escape as escape_xml_text
-from typing import Any
+from typing import Any, ClassVar
 
 from llama_index.core import Settings
 from llama_index.core.base.base_retriever import BaseRetriever
@@ -27,8 +27,8 @@ class MatchMode(str, Enum):
 class OpenDMARetriever(BaseRetriever):
     """Retrieve LlamaIndex nodes from OpenDMA search results.
 
-    The generic retriever passes the input string through unchanged as the
-    OpenDMA query. Vendor-specific subclasses can override ``_build_query`` to
+    An explicit ``query_language`` passes the input string through unchanged as
+    the OpenDMA query. With ``query_language=None``, vendor-specific subclasses
     construct safe repository-specific queries from natural-language input.
 
     ``match_mode`` defaults to ``MatchMode.ANY`` and controls specialized
@@ -41,7 +41,7 @@ class OpenDMARetriever(BaseRetriever):
         username: str,
         password: str,
         repository_id: str,
-        query_language: str,
+        query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
         similarity_top_k: int | None = None,
@@ -80,23 +80,37 @@ class OpenDMARetriever(BaseRetriever):
         self.raise_on_error = raise_on_error
         self.metadata_fn = metadata_fn
 
-    def _build_query(self, query: str) -> str:
+    _build_query_language: ClassVar[str | None] = None
+
+    def _build_query(self, query: str) -> str:  # noqa: ARG002
         """Build the OpenDMA query from the retriever input."""
-        return query
+        raise NotImplementedError(
+            "This retriever does not know how to create a query string from the input. "
+            "Set query_language to pass a raw query through unchanged."
+        )
+
+    def _prepare_query(self, query: str) -> tuple[str, str]:
+        if self.query_language is not None:
+            return query, self.query_language
+
+        built_query = self._build_query(query)
+        if self._build_query_language is None:
+            raise NotImplementedError("This retriever does not define a generated query language")
+        return built_query, self._build_query_language
 
     def _get_transformations(self) -> list[TransformComponent]:
         if self.transformations is not None:
             return self.transformations
         return [Settings.node_parser]
 
-    def _create_reader(self, query: str) -> OpenDMAReader:
+    def _create_reader(self, query: str, query_language: str) -> OpenDMAReader:
         return OpenDMAReader(
             endpoint=self.endpoint,
             username=self.username,
             password=self.password,
             repository_id=self.repository_id,
             query=query,
-            query_language=self.query_language,
+            query_language=query_language,
             file_extractor_per_mimetype=self.file_extractor_per_mimetype,
             include_no_content=self.include_no_content,
             include_unhandled_content=self.include_unhandled_content,
@@ -126,8 +140,7 @@ class OpenDMARetriever(BaseRetriever):
         return nodes[: self.similarity_top_k]
 
     def _retrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
-        query = self._build_query(query_bundle.query_str)
-        reader = self._create_reader(query)
+        reader = self._create_reader(*self._prepare_query(query_bundle.query_str))
 
         nodes_with_score: list[NodeWithScore] = []
         for document in reader.lazy_load_data():
@@ -141,8 +154,7 @@ class OpenDMARetriever(BaseRetriever):
         return nodes_with_score
 
     async def _aretrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
-        query = self._build_query(query_bundle.query_str)
-        reader = self._create_reader(query)
+        reader = self._create_reader(*self._prepare_query(query_bundle.query_str))
 
         nodes_with_score: list[NodeWithScore] = []
         documents = await reader.alazy_load_data()
@@ -171,7 +183,7 @@ class AlfrescoRetriever(OpenDMARetriever):
         username: str,
         password: str,
         repository_id: str = "Alfresco",
-        query_language: str = "alfresco:afts",
+        query_language: str | None = None,
         sites: list[str] | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
@@ -212,6 +224,8 @@ class AlfrescoRetriever(OpenDMARetriever):
         )
         self.sites = sites
 
+    _build_query_language: ClassVar[str] = "alfresco:afts"
+
     def _build_query(self, query: str) -> str:
         normalized_query = re.sub(r"\s+", " ", query).strip()
         if not normalized_query:
@@ -245,7 +259,7 @@ class FileNetP8Retriever(OpenDMARetriever):
         username: str,
         password: str,
         repository_id: str,
-        query_language: str = "filenetp8:sql",
+        query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
         similarity_top_k: int | None = None,
@@ -279,6 +293,8 @@ class FileNetP8Retriever(OpenDMARetriever):
             verbose=verbose,
             match_mode=match_mode,
         )
+
+    _build_query_language: ClassVar[str] = "filenetp8:sql"
 
     def _build_query(self, query: str) -> str:
         words = _split_words(query)
@@ -324,7 +340,7 @@ class DocumentumRetriever(OpenDMARetriever):
         username: str,
         password: str,
         repository_id: str,
-        query_language: str = "dctm:dql",
+        query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
         similarity_top_k: int | None = None,
@@ -359,6 +375,8 @@ class DocumentumRetriever(OpenDMARetriever):
             match_mode=match_mode,
         )
 
+    _build_query_language: ClassVar[str] = "dctm:dql"
+
     def _build_query(self, query: str) -> str:
         words = _split_words(query)
         if not words:
@@ -392,7 +410,7 @@ class OnBaseRetriever(OpenDMARetriever):
         username: str,
         password: str,
         repository_id: str,
-        query_language: str = "onbase:DocumentQuery",
+        query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
         similarity_top_k: int | None = None,
@@ -426,6 +444,8 @@ class OnBaseRetriever(OpenDMARetriever):
             verbose=verbose,
             match_mode=match_mode,
         )
+
+    _build_query_language: ClassVar[str] = "onbase:DocumentQuery"
 
     def _build_query(self, query: str) -> str:
         words = _split_words(query.replace('"', "").replace("'", ""))
