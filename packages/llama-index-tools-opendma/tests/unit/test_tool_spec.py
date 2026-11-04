@@ -340,11 +340,11 @@ def create_fake_folder_a() -> OdmaObject:
     return create_fake_folder(props)
 
 
-def create_fake_site() -> OdmaObject:
+def create_fake_site(short_name: str = "swsdp") -> OdmaObject:
     props = [
         OdmaPropertyImpl(
             OdmaQName("opendma", "Id"),
-            OdmaId("site-swsdp"),
+            OdmaId(f"site-{short_name}"),
             None,
             OdmaType.ID,
             False,
@@ -352,7 +352,7 @@ def create_fake_site() -> OdmaObject:
         ),
         OdmaPropertyImpl(
             OdmaQName("alfresco:cm", "name"),
-            "swsdp",
+            short_name,
             None,
             OdmaType.STRING,
             False,
@@ -360,7 +360,7 @@ def create_fake_site() -> OdmaObject:
         ),
         OdmaPropertyImpl(
             OdmaQName("alfresco:cm", "title"),
-            "Sample: Web Site Design Project",
+            f"Site {short_name}",
             None,
             OdmaType.STRING,
             False,
@@ -368,7 +368,7 @@ def create_fake_site() -> OdmaObject:
         ),
         OdmaPropertyImpl(
             OdmaQName("alfresco:cm", "description"),
-            "This is a Sample Alfresco Team site.",
+            f"Description {short_name}",
             None,
             OdmaType.STRING,
             False,
@@ -1098,31 +1098,123 @@ class TestAlfrescoToolSpec:
             "alfresco_list_sites",
         ]
 
-    def test_list_sites_returns_site_descriptions(
+    def test_list_sites_returns_paged_results(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        session = FakeOdmaSession(objects=[create_fake_site(), create_fake_doc_a()])
+        sessions: list[FakeOdmaSession] = []
+
+        def create_session() -> FakeOdmaSession:
+            session = FakeOdmaSession(
+                objects=[
+                    create_fake_site("site-a"),
+                    create_fake_doc_a(),
+                    create_fake_site("site-b"),
+                    create_fake_site("site-c"),
+                ]
+            )
+            sessions.append(session)
+            return session
+
+        tool_spec = AlfrescoToolSpec(
+            endpoint="http://localhost:7070/opendma/alf",
+            username="admin",
+            password="admin",
+            site_page_size=2,
+        )
+        monkeypatch.setattr(tool_spec, "_create_session", create_session)
+
+        first_page = tool_spec.alfresco_list_sites()
+        second_page = tool_spec.alfresco_list_sites(first_page["continuation_token"])
+
+        assert [site["short_name"] for site in first_page["sites"]] == [
+            "site-a",
+            "site-b",
+        ]
+        assert first_page["has_more"] is True
+        assert first_page["continuation_token"] is not None
+        assert [site["short_name"] for site in second_page["sites"]] == ["site-c"]
+        assert second_page["has_more"] is False
+        assert second_page["continuation_token"] is None
+        assert all(session.query_language == "alfresco:afts" for session in sessions)
+        assert all(session.query == 'TYPE:"st:site"' for session in sessions)
+        assert all(session.closed for session in sessions)
+
+    def test_list_sites_tool_accepts_continuation_token(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tool_spec = AlfrescoToolSpec(
+            endpoint="http://localhost:7070/opendma/alf",
+            username="admin",
+            password="admin",
+            site_page_size=1,
+        )
+        monkeypatch.setattr(
+            tool_spec,
+            "_create_session",
+            lambda: FakeOdmaSession(
+                objects=[create_fake_site("site-a"), create_fake_site("site-b")]
+            ),
+        )
+        tools_by_name = {tool.metadata.name: tool for tool in tool_spec.to_tool_list()}
+
+        first_page = tools_by_name["alfresco_list_sites"].call()
+        second_page = tools_by_name["alfresco_list_sites"].call(
+            continuation_token=first_page.raw_output["continuation_token"]
+        )
+
+        assert first_page.raw_output["sites"][0]["short_name"] == "site-a"
+        assert second_page.raw_output["sites"][0]["short_name"] == "site-b"
+
+    def test_list_sites_returns_error_payload_for_invalid_token(self) -> None:
         tool_spec = AlfrescoToolSpec(
             endpoint="http://localhost:7070/opendma/alf",
             username="admin",
             password="admin",
         )
-        monkeypatch.setattr(tool_spec, "_create_session", lambda: session)
+
+        result = tool_spec.alfresco_list_sites(continuation_token="invalid")
+
+        assert result == {
+            "error": True,
+            "tool": "alfresco_list_sites",
+            "error_type": "ValueError",
+            "message": "Invalid continuation token",
+        }
+
+    def test_list_sites_returns_standard_error_payload(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        tool_spec = AlfrescoToolSpec(
+            endpoint="http://localhost:7070/opendma/alf",
+            username="admin",
+            password="admin",
+        )
+
+        def raise_error() -> FakeOdmaSession:
+            raise RuntimeError("repository unavailable")
+
+        monkeypatch.setattr(tool_spec, "_create_session", raise_error)
 
         result = tool_spec.alfresco_list_sites()
 
-        assert session.query_language == "alfresco:afts"
-        assert session.query == 'TYPE:"st:site"'
-        assert session.closed
-        assert result == [
-            {
-                "short_name": "swsdp",
-                "title": "Sample: Web Site Design Project",
-                "description": "This is a Sample Alfresco Team site.",
-                "root_folder_id": "site-swsdp",
-            }
-        ]
+        assert result == {
+            "error": True,
+            "tool": "alfresco_list_sites",
+            "error_type": "RuntimeError",
+            "message": "repository unavailable",
+        }
+
+    def test_init_rejects_non_positive_site_page_size(self) -> None:
+        with pytest.raises(ValueError, match="site_page_size must be greater than 0"):
+            AlfrescoToolSpec(
+                endpoint="http://localhost:7070/opendma/alf",
+                username="admin",
+                password="admin",
+                site_page_size=0,
+            )
 
     def test_list_sites_returns_input_error_for_unexpected_parameter(self) -> None:
         tool_spec = AlfrescoToolSpec(
@@ -1137,7 +1229,9 @@ class TestAlfrescoToolSpec:
             "error": True,
             "tool": "alfresco_list_sites",
             "error_type": "ToolInputError",
-            "message": "Unexpected parameter(s): unexpected. Allowed parameters: none.",
+            "message": (
+                "Unexpected parameter(s): unexpected. Allowed parameters: continuation_token."
+            ),
         }
 
 

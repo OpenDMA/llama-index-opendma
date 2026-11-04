@@ -170,6 +170,11 @@ class OpenDMADescribeClassInput(BaseModel):
 class AlfrescoListSitesInput(BaseModel):
     """Input for alfresco_list_sites."""
 
+    continuation_token: str | None = Field(
+        default=None,
+        description="Opaque continuation token returned by a previous call.",
+    )
+
 
 class SiteDescription(BaseModel):
     """Description of an Alfresco site."""
@@ -178,6 +183,14 @@ class SiteDescription(BaseModel):
     title: str
     description: str
     root_folder_id: str
+
+
+class AlfrescoListSitesResult(BaseModel):
+    """Paged Alfresco site listing."""
+
+    sites: list[SiteDescription]
+    has_more: bool
+    continuation_token: str | None = None
 
 
 @dataclass
@@ -904,6 +917,7 @@ class AlfrescoToolSpec(_SearchToolSpec):
         read_text_cache_enabled: bool = True,
         read_text_cache_max_objects: int = 32,
         read_text_cache_ttl_seconds: int | None = 21600,
+        site_page_size: int = 50,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
@@ -918,6 +932,9 @@ class AlfrescoToolSpec(_SearchToolSpec):
             read_text_cache_max_objects=read_text_cache_max_objects,
             read_text_cache_ttl_seconds=read_text_cache_ttl_seconds,
         )
+        self.site_page_size = site_page_size
+        if self.site_page_size <= 0:
+            raise ValueError("site_page_size must be greater than 0")
 
     def to_tool_list(
         self,
@@ -934,21 +951,26 @@ class AlfrescoToolSpec(_SearchToolSpec):
                 name="alfresco_list_sites",
                 description=(
                     "List Alfresco sites with short name, title, description, "
-                    "and root folder object ID."
+                    "and root folder object ID. Use continuation_token when "
+                    "has_more is true."
                 ),
                 fn=self.alfresco_list_sites,
                 fn_schema=AlfrescoListSitesInput,
             ),
         ]
 
-    def alfresco_list_sites(self, **kwargs: Any) -> list[dict[str, Any]] | dict[str, Any]:
+    def alfresco_list_sites(
+        self,
+        continuation_token: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         """Implementation for alfresco_list_sites."""
         try:
             input_error = self._validate_tool_input(
                 tool_name="alfresco_list_sites",
                 provided=kwargs,
                 required={},
-                allowed=set(),
+                allowed={"continuation_token"},
             )
             if input_error is not None:
                 return input_error
@@ -961,10 +983,21 @@ class AlfrescoToolSpec(_SearchToolSpec):
                     'TYPE:"st:site"',
                 )
 
-                sites = []
+                offset = self._decode_offset_token(continuation_token)
+                sites: list[SiteDescription] = []
+                site_index = 0
+                has_more = False
                 for obj in search_result.get_objects():
                     if not isinstance(obj, OdmaFolder):
                         continue
+
+                    if site_index < offset:
+                        site_index += 1
+                        continue
+                    if len(sites) >= self.site_page_size:
+                        has_more = True
+                        break
+
                     sites.append(
                         SiteDescription(
                             short_name=self._metadata_string(obj, "alfresco:cm:name"),
@@ -976,11 +1009,18 @@ class AlfrescoToolSpec(_SearchToolSpec):
                             root_folder_id=str(obj.get_id()),
                         )
                     )
-                return [site.model_dump() for site in sites]
+                    site_index += 1
+
+                next_offset = offset + len(sites)
+                return AlfrescoListSitesResult(
+                    sites=sites,
+                    has_more=has_more,
+                    continuation_token=self._encode_offset_token(next_offset) if has_more else None,
+                ).model_dump()
             finally:
                 session.close()
         except Exception as exc:
-            return [self._tool_error("alfresco_list_sites", exc)]
+            return self._tool_error("alfresco_list_sites", exc)
 
     def _search_tool_description(self) -> str:
         return (
