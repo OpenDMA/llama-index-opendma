@@ -41,7 +41,10 @@ retriever = OpenDMARetriever(
     query_language="alfresco:cmis",
 )
 
-nodes = retriever.retrieve("SELECT * FROM cmis:document")
+nodes = retriever.retrieve(
+    "SELECT * FROM cmis:document",
+    chunk_query="contract",
+)
 ```
 
 Retrievers use the same [content-state](./Reader.md#content-states)
@@ -93,10 +96,15 @@ Optional arguments:
   content
 - `transformations`: LlamaIndex transformations used to turn documents into
   nodes
-- `similarity_top_k`: maximum number of LlamaIndex `NodeWithScore` objects to
-  return
+- `similarity_top_k`: positive maximum number of LlamaIndex `NodeWithScore`
+  objects to return; defaults to `5`
 - `match_mode`: `MatchMode.ANY` (default), `MatchMode.ALL`, or
   `MatchMode.PHRASE`; applies to the specialized full-text retrievers only
+- `chunk_filter`: `ChunkFilter.ANY` (default), `ChunkFilter.ALL`,
+  `ChunkFilter.PHRASE`, or `ChunkFilter.NONE`
+- `chunk_ranking`: `ChunkRanking.NONE` (default) or `ChunkRanking.BM25`
+- `ranking_batch_size`: number of OpenDMA documents included in each ranking
+  batch; defaults to `20` and must be positive when ranking is enabled
 - `raise_on_error`: raise exceptions while retrieving or transforming individual
   documents instead of continuing
 - `metadata_fn`: optional callable for adding custom metadata
@@ -114,6 +122,11 @@ Setting `query_language` selects raw-query mode on every retriever, including
 specialized ones. The query is passed through unchanged using that language;
 `match_mode` and generated query restrictions such as Alfresco `sites` are not
 applied. Include any restrictions directly in the raw query.
+
+Raw query syntax cannot be used reliably for chunk filtering or ranking. Pass a
+separate `chunk_query` to `retrieve` or `aretrieve` when either is enabled. No
+`chunk_query` is required when both `chunk_filter=ChunkFilter.NONE` and
+`chunk_ranking=ChunkRanking.NONE`.
 
 Existing callers that explicitly set the platform's language while supplying
 plain search text should remove that argument to retain query construction.
@@ -154,14 +167,82 @@ For example, `research OR development` in `ALL` mode becomes
 `owner's` becomes `owners`. Input that is empty after filtering is rejected.
 
 In raw-query mode, every retriever ignores `match_mode` and passes the query
-through unchanged. The retriever preserves repository result order and does not
-independently rerank the returned nodes. Changing the matching mode can change
-the repository's relevance scores and result ordering in generated mode.
-Returned `NodeWithScore` objects continue to have `score=None`.
+through unchanged. Changing the matching mode can change the repository's
+relevance scores and result ordering in generated mode.
 
 The default for Alfresco is now `MatchMode.ANY`, replacing the previous
 whole-input quoted query. Set `MatchMode.PHRASE` to retain that query behavior.
 The other specialized retrievers continue to default to OR-connected terms.
+
+## Chunk Filtering and Ranking
+
+Repository searches rank complete ECM documents. LlamaIndex transformations can
+split each result into several nodes, so a matching repository document can
+produce nodes that do not contain the search terms. Chunk filtering is therefore
+configured independently from `match_mode`:
+
+```python
+from llama_index.retrievers.opendma import (
+    AlfrescoRetriever,
+    ChunkFilter,
+    ChunkRanking,
+    MatchMode,
+)
+
+retriever = AlfrescoRetriever(
+    endpoint="http://localhost:7070/opendma/alf",
+    username="admin",
+    password="admin",
+    match_mode=MatchMode.ALL,
+    chunk_filter=ChunkFilter.ANY,
+    chunk_ranking=ChunkRanking.BM25,
+    ranking_batch_size=20,
+    similarity_top_k=5,
+)
+
+nodes = retriever.retrieve("website localisation")
+```
+
+Filtering uses Unicode case-folded word tokens from each node's content:
+
+- `ANY`: retain nodes containing at least one query token
+- `ALL`: retain nodes containing every query token, regardless of order
+- `PHRASE`: retain nodes containing all query tokens consecutively and in order
+- `NONE`: retain every transformed node
+
+Filtering does not implement stemming, synonyms, fuzzy matching, or the
+repository's language analyzer. It can therefore remove a node originating from
+a repository result that matched through those features or through metadata.
+
+Without ranking, the retriever preserves repository document order and node
+order. BM25 ranking collects nodes from `ranking_batch_size` OpenDMA documents,
+filters them, and ranks the surviving nodes within that batch. If fewer than
+`similarity_top_k` nodes have been selected, retrieval continues with another
+batch. Scores are not compared across batches, and returned `NodeWithScore`
+objects have `score=None`. Empty, unsupported, and failed OpenDMA documents still
+count toward the document batch size.
+
+For a raw repository query, supply separate text for post-processing:
+
+```python
+nodes = retriever.retrieve(
+    "SELECT * FROM cmis:document",
+    chunk_query="website localisation",
+)
+```
+
+Query engines can carry the separate text in an `OpenDMAQueryBundle`:
+
+```python
+from llama_index.retrievers.opendma import OpenDMAQueryBundle
+
+response = query_engine.query(
+    OpenDMAQueryBundle(
+        query_str="SELECT * FROM cmis:document",
+        chunk_query="website localisation",
+    )
+)
+```
 
 ## AlfrescoRetriever
 

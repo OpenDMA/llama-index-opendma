@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,22 @@ class BinaryReader(BaseReader):
 
 class DefaultBinaryReader(BinaryReader):
     pass
+
+
+class TrackingSession:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class SourceDocument:
+    def __init__(self, index: int) -> None:
+        self.index = index
+
+    def get_id(self) -> str:
+        return str(self.index)
 
 
 class TestOpenDMAReader:
@@ -176,6 +193,73 @@ class TestOpenDMAReader:
         assert documents[0].metadata["reader"] == "binary"
         assert "file_name" not in documents[0].metadata
         assert "file_size" not in documents[0].metadata
+
+    def test_iter_data_streams_and_optionally_preserves_empty_groups(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        reader = OpenDMAReader(
+            endpoint="http://localhost:8080/opendma",
+            username="admin",
+            password="admin",
+            repository_id="sample-repo",
+            document_ids=["document"],
+        )
+        session = TrackingSession()
+        consumed: list[int] = []
+
+        def iter_sources(_: Any) -> Any:
+            for index in range(2):
+                consumed.append(index)
+                yield SourceDocument(index)
+
+        monkeypatch.setattr(reader, "_create_session", lambda: session)
+        monkeypatch.setattr(reader, "_iter_opendma_documents", iter_sources)
+        monkeypatch.setattr(
+            reader,
+            "_transform_document",
+            lambda source: [] if source.index == 0 else [Document(text="second")],
+        )
+
+        groups = reader.iter_data(include_empty=True)
+        assert next(groups) == []
+        assert consumed == [0]
+        assert [document.text for document in next(groups)] == ["second"]
+        groups.close()
+        assert session.closed is True
+
+    def test_aiter_data_preserves_groups_and_closes_session(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        reader = OpenDMAReader(
+            endpoint="http://localhost:8080/opendma",
+            username="admin",
+            password="admin",
+            repository_id="sample-repo",
+            document_ids=["document"],
+        )
+        session = TrackingSession()
+        monkeypatch.setattr(reader, "_create_session", lambda: session)
+        monkeypatch.setattr(
+            reader,
+            "_iter_opendma_documents",
+            lambda _: iter([SourceDocument(0), SourceDocument(1)]),
+        )
+        monkeypatch.setattr(
+            reader,
+            "_transform_document",
+            lambda source: [] if source.index == 0 else [Document(text="second")],
+        )
+
+        async def collect() -> list[list[Document]]:
+            return [group async for group in reader.aiter_data(include_empty=True)]
+
+        groups = asyncio.run(collect())
+
+        assert groups[0] == []
+        assert [document.text for document in groups[1]] == ["second"]
+        assert session.closed is True
 
 
 class TestAlfrescoReader:

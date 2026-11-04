@@ -66,7 +66,10 @@ retriever = OpenDMARetriever(
     query_language="alfresco:cmis",
 )
 
-nodes = retriever.retrieve("SELECT * FROM cmis:document")
+nodes = retriever.retrieve(
+    "SELECT * FROM cmis:document",
+    chunk_query="contract",
+)
 ```
 
 See the [Retriever](./Retriever.md) documentation for details.

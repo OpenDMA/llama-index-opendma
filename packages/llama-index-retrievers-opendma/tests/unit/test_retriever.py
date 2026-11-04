@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from typing import Any
 from xml.etree import ElementTree
 
@@ -18,10 +18,13 @@ from llama_index.core.schema import (
 )
 from llama_index.retrievers.opendma import (
     AlfrescoRetriever,
+    ChunkFilter,
+    ChunkRanking,
     DocumentumRetriever,
     FileNetP8Retriever,
     MatchMode,
     OnBaseRetriever,
+    OpenDMAQueryBundle,
     OpenDMARetriever,
 )
 
@@ -33,16 +36,32 @@ class RecordingReader:
         self.retriever = retriever
 
     def lazy_load_data(self) -> Iterable[Document]:
+        for documents in self.iter_data():
+            yield from documents
+
+    def iter_data(
+        self,
+        show_progress: bool = False,  # noqa: ARG002
+        include_empty: bool = False,  # noqa: ARG002
+    ) -> Iterable[list[Document]]:
         for index in range(self.retriever.document_count):
             document = Document(
                 text="result" if self.retriever.document_count == 1 else f"result {index}",
                 id_=f"document-{index}",
             )
             self.retriever.yielded_documents += 1
-            yield document
+            yield [document]
 
     async def alazy_load_data(self) -> Iterable[Document]:
         return self.lazy_load_data()
+
+    async def aiter_data(
+        self,
+        show_progress: bool = False,  # noqa: ARG002
+        include_empty: bool = False,  # noqa: ARG002
+    ) -> AsyncIterator[list[Document]]:
+        for documents in self.iter_data():
+            yield documents
 
 
 class RecordingOpenDMARetriever(OpenDMARetriever):
@@ -54,6 +73,7 @@ class RecordingOpenDMARetriever(OpenDMARetriever):
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
+        kwargs.setdefault("chunk_filter", ChunkFilter.NONE)
         super().__init__(*args, **kwargs)
         self.created_query = None
         self.created_query_language = None
@@ -75,6 +95,7 @@ class RecordingAlfrescoRetriever(AlfrescoRetriever):
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
+        kwargs.setdefault("chunk_filter", ChunkFilter.NONE)
         super().__init__(*args, **kwargs)
         self.created_query = None
         self.created_query_language = None
@@ -96,6 +117,7 @@ class RecordingFileNetP8Retriever(FileNetP8Retriever):
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
+        kwargs.setdefault("chunk_filter", ChunkFilter.NONE)
         super().__init__(*args, **kwargs)
         self.created_query = None
         self.created_query_language = None
@@ -117,6 +139,7 @@ class RecordingDocumentumRetriever(DocumentumRetriever):
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
+        kwargs.setdefault("chunk_filter", ChunkFilter.NONE)
         super().__init__(*args, **kwargs)
         self.created_query = None
         self.created_query_language = None
@@ -138,6 +161,7 @@ class RecordingOnBaseRetriever(OnBaseRetriever):
     yielded_documents: int
 
     def __init__(self, *args: Any, document_count: int = 1, **kwargs: Any) -> None:
+        kwargs.setdefault("chunk_filter", ChunkFilter.NONE)
         super().__init__(*args, **kwargs)
         self.created_query = None
         self.created_query_language = None
@@ -148,6 +172,63 @@ class RecordingOnBaseRetriever(OnBaseRetriever):
         self.created_query = query
         self.created_query_language = query_language
         return RecordingReader(self)
+
+
+class GroupedRecordingReader:
+    """Reader test double that preserves configured source-document groups."""
+
+    def __init__(self, retriever: Any) -> None:
+        self.retriever = retriever
+
+    def iter_data(
+        self,
+        show_progress: bool = False,  # noqa: ARG002
+        include_empty: bool = False,  # noqa: ARG002
+    ) -> Iterable[list[Document]]:
+        for group_index, group in enumerate(self.retriever.document_groups):
+            self.retriever.yielded_groups += 1
+            yield [
+                Document(text=content, id_=f"document-{group_index}-{node_index}")
+                for node_index, content in enumerate(group)
+            ]
+
+    async def aiter_data(
+        self,
+        show_progress: bool = False,  # noqa: ARG002
+        include_empty: bool = False,  # noqa: ARG002
+    ) -> AsyncIterator[list[Document]]:
+        for documents in self.iter_data():
+            yield documents
+
+
+class GroupedRecordingRetriever(OpenDMARetriever):
+    """Retriever test double with explicit OpenDMA source-document groups."""
+
+    def __init__(
+        self,
+        *args: Any,
+        document_groups: list[list[str]],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.document_groups = document_groups
+        self.yielded_groups = 0
+
+    def _create_reader(  # type: ignore[override]
+        self,
+        query: str,  # noqa: ARG002
+        query_language: str,  # noqa: ARG002
+    ) -> GroupedRecordingReader:
+        return GroupedRecordingReader(self)
+
+
+class GeneratedGroupedRecordingRetriever(GroupedRecordingRetriever):
+    """Grouped retriever that builds a repository query from natural language."""
+
+    _build_query_language = "test:generated"
+
+    def _build_query(self, query: str) -> str:
+        return f"generated:{query}"
 
 
 class SplitFirstDocument(TransformComponent):
@@ -433,6 +514,269 @@ def test_generic_retriever_requires_query_language_on_retrieval() -> None:
     assert retriever.created_query_language is None
 
 
+class TestChunkPostProcessing:
+    """Test filtering, ranking, and source-document batching."""
+
+    @pytest.mark.parametrize(
+        ("chunk_filter", "expected"),
+        [
+            (ChunkFilter.NONE, ["Catalog only", "DOG and cat", "A dog cat"]),
+            (ChunkFilter.ANY, ["DOG and cat", "A dog cat"]),
+            (ChunkFilter.ALL, ["DOG and cat", "A dog cat"]),
+            (ChunkFilter.PHRASE, ["A dog cat"]),
+        ],
+    )
+    def test_filter_modes_use_casefolded_word_tokens(
+        self,
+        chunk_filter: ChunkFilter,
+        expected: list[str],
+    ) -> None:
+        retriever = GroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            query_language="test:raw",
+            transformations=[],
+            chunk_filter=chunk_filter,
+            document_groups=[["Catalog only", "DOG and cat", "A dog cat"]],
+            similarity_top_k=5,
+        )
+
+        nodes = retriever.retrieve("raw query", chunk_query="dog cat")
+
+        assert node_texts(nodes) == expected
+
+    def test_default_filter_is_any(self) -> None:
+        retriever = GeneratedGroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            transformations=[],
+            document_groups=[["alpha match", "unrelated"]],
+        )
+
+        assert node_texts(retriever.retrieve("alpha")) == ["alpha match"]
+
+    @pytest.mark.parametrize("chunk_filter", list(ChunkFilter))
+    def test_filtering_has_sync_async_parity(self, chunk_filter: ChunkFilter) -> None:
+        def create_retriever() -> GroupedRecordingRetriever:
+            return GroupedRecordingRetriever(
+                endpoint="http://localhost/opendma",
+                username="ignored",
+                password="ignored",
+                repository_id="test",
+                query_language="test:raw",
+                transformations=[],
+                chunk_filter=chunk_filter,
+                document_groups=[["alpha beta", "beta alpha", "alphabet"]],
+                similarity_top_k=5,
+            )
+
+        sync_nodes = create_retriever().retrieve("raw", chunk_query="alpha beta")
+        async_nodes = asyncio.run(create_retriever().aretrieve("raw", chunk_query="alpha beta"))
+
+        assert node_texts(async_nodes) == node_texts(sync_nodes)
+
+    @pytest.mark.parametrize(
+        ("chunk_filter", "chunk_ranking"),
+        [
+            (ChunkFilter.ANY, ChunkRanking.NONE),
+            (ChunkFilter.NONE, ChunkRanking.BM25),
+        ],
+    )
+    def test_raw_query_requires_chunk_query_for_post_processing(
+        self,
+        chunk_filter: ChunkFilter,
+        chunk_ranking: ChunkRanking,
+    ) -> None:
+        retriever = GroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            query_language="test:raw",
+            transformations=[],
+            chunk_filter=chunk_filter,
+            chunk_ranking=chunk_ranking,
+            document_groups=[["alpha"]],
+        )
+
+        with pytest.raises(ValueError, match="chunk_query is required"):
+            retriever.retrieve("SELECT something")
+
+    def test_raw_query_needs_no_chunk_query_when_post_processing_is_disabled(self) -> None:
+        retriever = GroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            query_language="test:raw",
+            transformations=[],
+            chunk_filter=ChunkFilter.NONE,
+            chunk_ranking=ChunkRanking.NONE,
+            document_groups=[["alpha"]],
+        )
+
+        assert node_texts(retriever.retrieve("SELECT something")) == ["alpha"]
+
+    def test_generated_query_uses_original_input_for_filtering(self) -> None:
+        retriever = GeneratedGroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            transformations=[],
+            chunk_filter=ChunkFilter.ALL,
+            document_groups=[["website localisation", "generated test query"]],
+        )
+
+        nodes = retriever.retrieve("website localisation")
+
+        assert node_texts(nodes) == ["website localisation"]
+
+    def test_chunk_query_overrides_generated_input(self) -> None:
+        retriever = GeneratedGroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            transformations=[],
+            chunk_filter=ChunkFilter.ALL,
+            document_groups=[["website localisation", "contract details"]],
+        )
+
+        nodes = retriever.retrieve("website localisation", chunk_query="contract")
+
+        assert node_texts(nodes) == ["contract details"]
+
+    def test_query_engine_can_supply_chunk_query_in_query_bundle(self) -> None:
+        retriever = GroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            query_language="test:raw",
+            transformations=[],
+            document_groups=[["contract details", "website localisation"]],
+        )
+
+        nodes = retriever.retrieve(
+            OpenDMAQueryBundle(query_str="SELECT something", chunk_query="contract")
+        )
+
+        assert node_texts(nodes) == ["contract details"]
+
+    def test_bm25_ranks_chunks_within_repository_batch(self) -> None:
+        retriever = GroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            query_language="test:raw",
+            transformations=[],
+            chunk_filter=ChunkFilter.ANY,
+            chunk_ranking=ChunkRanking.BM25,
+            ranking_batch_size=2,
+            document_groups=[
+                ["alpha unrelated words", "alpha beta beta beta"],
+                ["beta only"],
+                ["alpha beta from a later repository document"],
+            ],
+            similarity_top_k=2,
+        )
+
+        nodes = retriever.retrieve("raw", chunk_query="alpha beta")
+
+        assert node_texts(nodes) == ["alpha beta beta beta", "beta only"]
+        assert retriever.yielded_groups == 2
+        assert all(node.score is None for node in nodes)
+
+    def test_bm25_ranking_has_sync_async_parity(self) -> None:
+        def create_retriever() -> GroupedRecordingRetriever:
+            return GroupedRecordingRetriever(
+                endpoint="http://localhost/opendma",
+                username="ignored",
+                password="ignored",
+                repository_id="test",
+                query_language="test:raw",
+                transformations=[],
+                chunk_filter=ChunkFilter.ANY,
+                chunk_ranking=ChunkRanking.BM25,
+                ranking_batch_size=2,
+                document_groups=[
+                    ["alpha unrelated words", "alpha beta beta beta"],
+                    ["beta only"],
+                ],
+                similarity_top_k=2,
+            )
+
+        sync_nodes = create_retriever().retrieve("raw", chunk_query="alpha beta")
+        async_nodes = asyncio.run(create_retriever().aretrieve("raw", chunk_query="alpha beta"))
+
+        assert node_texts(async_nodes) == node_texts(sync_nodes)
+
+    def test_ranking_continues_with_next_batch_until_top_k_is_reached(self) -> None:
+        retriever = GroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            query_language="test:raw",
+            transformations=[],
+            chunk_filter=ChunkFilter.ALL,
+            chunk_ranking=ChunkRanking.BM25,
+            ranking_batch_size=2,
+            document_groups=[
+                ["alpha only"],
+                [],
+                ["alpha beta first"],
+                ["alpha beta second"],
+            ],
+            similarity_top_k=2,
+        )
+
+        nodes = retriever.retrieve("raw", chunk_query="alpha beta")
+
+        assert node_texts(nodes) == ["alpha beta first", "alpha beta second"]
+        assert retriever.yielded_groups == 4
+
+    def test_ranking_flushes_final_partial_batch(self) -> None:
+        retriever = GroupedRecordingRetriever(
+            endpoint="http://localhost/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="test",
+            query_language="test:raw",
+            transformations=[],
+            chunk_filter=ChunkFilter.ANY,
+            chunk_ranking=ChunkRanking.BM25,
+            ranking_batch_size=5,
+            document_groups=[["alpha short"], ["alpha alpha relevant"]],
+            similarity_top_k=2,
+        )
+
+        nodes = retriever.retrieve("raw", chunk_query="alpha")
+
+        assert len(nodes) == 2
+        assert retriever.yielded_groups == 2
+
+    @pytest.mark.parametrize("ranking_batch_size", [0, -1])
+    def test_ranking_rejects_non_positive_batch_size(self, ranking_batch_size: int) -> None:
+        with pytest.raises(ValueError, match="ranking_batch_size must be greater than 0"):
+            GroupedRecordingRetriever(
+                endpoint="http://localhost/opendma",
+                username="ignored",
+                password="ignored",
+                repository_id="test",
+                query_language="test:raw",
+                chunk_ranking=ChunkRanking.BM25,
+                ranking_batch_size=ranking_batch_size,
+                document_groups=[],
+            )
+
+
 class TestOpenDMARetriever:
     """Test cases for OpenDMARetriever."""
 
@@ -467,7 +811,7 @@ class TestOpenDMARetriever:
 
         assert retriever.created_query == "test-query-bundle input"
 
-    def test_retrieve_returns_all_nodes_without_similarity_top_k(self) -> None:
+    def test_retrieve_returns_all_available_nodes_below_default_limit(self) -> None:
         retriever = RecordingOpenDMARetriever(
             endpoint="http://localhost:8080/opendma",
             username="ignored",
@@ -482,6 +826,22 @@ class TestOpenDMARetriever:
 
         assert node_texts(nodes) == ["result 0", "result 1", "result 2"]
         assert retriever.yielded_documents == 3
+
+    def test_retrieve_defaults_similarity_top_k_to_five(self) -> None:
+        retriever = RecordingOpenDMARetriever(
+            endpoint="http://localhost:8080/opendma",
+            username="ignored",
+            password="ignored",
+            repository_id="sample-repo",
+            query_language="test:test-query-language",
+            transformations=[],
+            document_count=7,
+        )
+
+        nodes = retriever.retrieve("test-raw input")
+
+        assert len(nodes) == 5
+        assert retriever.yielded_documents == 5
 
     def test_retrieve_respects_similarity_top_k(self) -> None:
         retriever = RecordingOpenDMARetriever(

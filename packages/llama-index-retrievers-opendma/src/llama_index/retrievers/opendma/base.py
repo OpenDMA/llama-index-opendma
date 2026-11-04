@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import Enum
 from html import escape as escape_xml_text
 from typing import Any, ClassVar
@@ -12,7 +14,13 @@ from llama_index.core.base.base_retriever import BaseRetriever
 from llama_index.core.callbacks import CallbackManager
 from llama_index.core.ingestion import arun_transformations, run_transformations
 from llama_index.core.readers.base import BaseReader
-from llama_index.core.schema import BaseNode, NodeWithScore, QueryBundle, TransformComponent
+from llama_index.core.schema import (
+    BaseNode,
+    NodeWithScore,
+    QueryBundle,
+    QueryType,
+    TransformComponent,
+)
 from llama_index.readers.opendma import AlfrescoReader, OpenDMAReader
 
 
@@ -22,6 +30,29 @@ class MatchMode(str, Enum):
     ANY = "any"
     ALL = "all"
     PHRASE = "phrase"
+
+
+class ChunkFilter(str, Enum):
+    """Text matching used to filter transformed chunks."""
+
+    NONE = "none"
+    ANY = "any"
+    ALL = "all"
+    PHRASE = "phrase"
+
+
+class ChunkRanking(str, Enum):
+    """Ranking applied to filtered chunks within each repository batch."""
+
+    NONE = "none"
+    BM25 = "bm25"
+
+
+@dataclass
+class OpenDMAQueryBundle(QueryBundle):
+    """LlamaIndex query bundle with a separate chunk post-processing query."""
+
+    chunk_query: str | None = None
 
 
 class OpenDMARetriever(BaseRetriever):
@@ -44,7 +75,7 @@ class OpenDMARetriever(BaseRetriever):
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
-        similarity_top_k: int | None = None,
+        similarity_top_k: int = 5,
         include_no_content: bool = False,
         include_unhandled_content: bool = False,
         raise_on_error: bool = False,
@@ -54,10 +85,16 @@ class OpenDMARetriever(BaseRetriever):
         objects: list[Any] | None = None,
         verbose: bool = False,
         match_mode: MatchMode = MatchMode.ANY,
+        chunk_filter: ChunkFilter = ChunkFilter.ANY,
+        chunk_ranking: ChunkRanking = ChunkRanking.NONE,
+        ranking_batch_size: int = 20,
     ) -> None:
         """Initialise the OpenDMA retriever."""
-        if similarity_top_k is not None and similarity_top_k <= 0:
+        if similarity_top_k <= 0:
             raise ValueError("similarity_top_k must be greater than 0")
+        chunk_ranking = ChunkRanking(chunk_ranking)
+        if chunk_ranking != ChunkRanking.NONE and ranking_batch_size <= 0:
+            raise ValueError("ranking_batch_size must be greater than 0 when ranking is enabled")
 
         super().__init__(
             callback_manager=callback_manager,
@@ -72,6 +109,9 @@ class OpenDMARetriever(BaseRetriever):
         self.repository_id = repository_id
         self.query_language = query_language
         self.match_mode = MatchMode(match_mode)
+        self.chunk_filter = ChunkFilter(chunk_filter)
+        self.chunk_ranking = chunk_ranking
+        self.ranking_batch_size = ranking_batch_size
         self.file_extractor_per_mimetype = file_extractor_per_mimetype
         self.transformations = transformations
         self.similarity_top_k = similarity_top_k
@@ -79,6 +119,45 @@ class OpenDMARetriever(BaseRetriever):
         self.include_unhandled_content = include_unhandled_content
         self.raise_on_error = raise_on_error
         self.metadata_fn = metadata_fn
+
+    def retrieve(
+        self,
+        str_or_query_bundle: QueryType,
+        *,
+        chunk_query: str | None = None,
+    ) -> list[NodeWithScore]:
+        """Retrieve nodes, optionally using separate text for chunk post-processing."""
+        return super().retrieve(
+            self._query_bundle_with_chunk_query(str_or_query_bundle, chunk_query)
+        )
+
+    async def aretrieve(
+        self,
+        str_or_query_bundle: QueryType,
+        *,
+        chunk_query: str | None = None,
+    ) -> list[NodeWithScore]:
+        """Asynchronously retrieve nodes with optional chunk post-processing text."""
+        return await super().aretrieve(
+            self._query_bundle_with_chunk_query(str_or_query_bundle, chunk_query)
+        )
+
+    def _query_bundle_with_chunk_query(
+        self,
+        query: QueryType,
+        chunk_query: str | None,
+    ) -> QueryType:
+        if chunk_query is None:
+            return query
+        if isinstance(query, str):
+            return OpenDMAQueryBundle(query_str=query, chunk_query=chunk_query)
+        return OpenDMAQueryBundle(
+            query_str=query.query_str,
+            image_path=query.image_path,
+            custom_embedding_strs=query.custom_embedding_strs,
+            embedding=query.embedding,
+            chunk_query=chunk_query,
+        )
 
     _build_query_language: ClassVar[str | None] = None
 
@@ -126,6 +205,9 @@ class OpenDMARetriever(BaseRetriever):
         )
         return list(nodes)
 
+    def _nodes_from_documents(self, documents: Sequence[BaseNode]) -> list[BaseNode]:
+        return [node for document in documents for node in self._nodes_from_document(document)]
+
     async def _anodes_from_document(self, document: BaseNode) -> list[BaseNode]:
         nodes = await arun_transformations(
             [document],
@@ -134,39 +216,144 @@ class OpenDMARetriever(BaseRetriever):
         )
         return list(nodes)
 
-    def _limit_nodes(self, nodes: list[NodeWithScore]) -> list[NodeWithScore]:
-        if self.similarity_top_k is None:
+    async def _anodes_from_documents(self, documents: Sequence[BaseNode]) -> list[BaseNode]:
+        nodes: list[BaseNode] = []
+        for document in documents:
+            nodes.extend(await self._anodes_from_document(document))
+        return nodes
+
+    def _post_processing_tokens(self, query_bundle: QueryBundle) -> list[str]:
+        if self.chunk_filter == ChunkFilter.NONE and self.chunk_ranking == ChunkRanking.NONE:
+            return []
+
+        chunk_query = (
+            query_bundle.chunk_query if isinstance(query_bundle, OpenDMAQueryBundle) else None
+        )
+        if chunk_query is None and self.query_language is None:
+            chunk_query = query_bundle.query_str
+        if chunk_query is None:
+            raise ValueError(
+                "chunk_query is required for raw-query retrieval when chunk filtering "
+                "or ranking is enabled"
+            )
+        tokens = _tokenize(chunk_query)
+        if not tokens:
+            raise ValueError("chunk_query must contain at least one word")
+        return tokens
+
+    def _filter_nodes(self, nodes: list[BaseNode], query_tokens: list[str]) -> list[BaseNode]:
+        if self.chunk_filter == ChunkFilter.NONE:
             return nodes
-        return nodes[: self.similarity_top_k]
+
+        filtered: list[BaseNode] = []
+        query_token_set = set(query_tokens)
+        for node in nodes:
+            content_tokens = _tokenize(node.get_content())
+            if self.chunk_filter == ChunkFilter.ANY:
+                matches = bool(query_token_set.intersection(content_tokens))
+            elif self.chunk_filter == ChunkFilter.ALL:
+                matches = query_token_set.issubset(content_tokens)
+            else:
+                matches = _contains_phrase(content_tokens, query_tokens)
+            if matches:
+                filtered.append(node)
+        return filtered
+
+    def _rank_nodes(self, nodes: list[BaseNode], query_tokens: list[str]) -> list[BaseNode]:
+        if self.chunk_ranking == ChunkRanking.NONE or len(nodes) < 2:
+            return nodes
+
+        corpus = [_tokenize(node.get_content()) for node in nodes]
+        if not any(corpus):
+            return nodes
+
+        from rank_bm25 import BM25Okapi
+
+        scores = BM25Okapi(corpus).get_scores(query_tokens)
+        ranked_indexes = sorted(range(len(nodes)), key=lambda index: scores[index], reverse=True)
+        return [nodes[index] for index in ranked_indexes]
+
+    def _consume_batch(
+        self,
+        batch: list[BaseNode],
+        query_tokens: list[str],
+        results: list[NodeWithScore],
+    ) -> None:
+        remaining = self.similarity_top_k - len(results)
+        results.extend(
+            NodeWithScore(node=node, score=None)
+            for node in self._rank_nodes(batch, query_tokens)[:remaining]
+        )
 
     def _retrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
         reader = self._create_reader(*self._prepare_query(query_bundle.query_str))
+        query_tokens = self._post_processing_tokens(query_bundle)
+        results: list[NodeWithScore] = []
+        groups = reader.iter_data(include_empty=True)
+        try:
+            if self.chunk_ranking == ChunkRanking.NONE:
+                for documents in groups:
+                    nodes = self._filter_nodes(self._nodes_from_documents(documents), query_tokens)
+                    for node in nodes:
+                        results.append(NodeWithScore(node=node, score=None))
+                        if len(results) >= self.similarity_top_k:
+                            return results
+                return results
 
-        nodes_with_score: list[NodeWithScore] = []
-        for document in reader.lazy_load_data():
-            for node in self._nodes_from_document(document):
-                nodes_with_score.append(NodeWithScore(node=node, score=None))
-                if (
-                    self.similarity_top_k is not None
-                    and len(nodes_with_score) >= self.similarity_top_k
-                ):
-                    return nodes_with_score
-        return nodes_with_score
+            batch: list[BaseNode] = []
+            batch_document_count = 0
+            for documents in groups:
+                batch.extend(
+                    self._filter_nodes(self._nodes_from_documents(documents), query_tokens)
+                )
+                batch_document_count += 1
+                if batch_document_count >= self.ranking_batch_size:
+                    self._consume_batch(batch, query_tokens, results)
+                    if len(results) >= self.similarity_top_k:
+                        return results
+                    batch = []
+                    batch_document_count = 0
+            if batch:
+                self._consume_batch(batch, query_tokens, results)
+            return results
+        finally:
+            groups.close()
 
     async def _aretrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
         reader = self._create_reader(*self._prepare_query(query_bundle.query_str))
+        query_tokens = self._post_processing_tokens(query_bundle)
+        results: list[NodeWithScore] = []
+        groups = reader.aiter_data(include_empty=True)
+        try:
+            if self.chunk_ranking == ChunkRanking.NONE:
+                async for documents in groups:
+                    nodes = self._filter_nodes(
+                        await self._anodes_from_documents(documents), query_tokens
+                    )
+                    for node in nodes:
+                        results.append(NodeWithScore(node=node, score=None))
+                        if len(results) >= self.similarity_top_k:
+                            return results
+                return results
 
-        nodes_with_score: list[NodeWithScore] = []
-        documents = await reader.alazy_load_data()
-        for document in documents:
-            for node in await self._anodes_from_document(document):
-                nodes_with_score.append(NodeWithScore(node=node, score=None))
-                if (
-                    self.similarity_top_k is not None
-                    and len(nodes_with_score) >= self.similarity_top_k
-                ):
-                    return nodes_with_score
-        return nodes_with_score
+            batch: list[BaseNode] = []
+            batch_document_count = 0
+            async for documents in groups:
+                batch.extend(
+                    self._filter_nodes(await self._anodes_from_documents(documents), query_tokens)
+                )
+                batch_document_count += 1
+                if batch_document_count >= self.ranking_batch_size:
+                    self._consume_batch(batch, query_tokens, results)
+                    if len(results) >= self.similarity_top_k:
+                        return results
+                    batch = []
+                    batch_document_count = 0
+            if batch:
+                self._consume_batch(batch, query_tokens, results)
+            return results
+        finally:
+            await groups.aclose()
 
 
 class AlfrescoRetriever(OpenDMARetriever):
@@ -187,7 +374,7 @@ class AlfrescoRetriever(OpenDMARetriever):
         sites: list[str] | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
-        similarity_top_k: int | None = None,
+        similarity_top_k: int = 5,
         include_no_content: bool = False,
         include_unhandled_content: bool = False,
         raise_on_error: bool = False,
@@ -197,6 +384,9 @@ class AlfrescoRetriever(OpenDMARetriever):
         objects: list[Any] | None = None,
         verbose: bool = False,
         match_mode: MatchMode = MatchMode.ANY,
+        chunk_filter: ChunkFilter = ChunkFilter.ANY,
+        chunk_ranking: ChunkRanking = ChunkRanking.NONE,
+        ranking_batch_size: int = 20,
     ) -> None:
         """Initialise the Alfresco retriever."""
         if sites is not None:
@@ -221,6 +411,9 @@ class AlfrescoRetriever(OpenDMARetriever):
             objects=objects,
             verbose=verbose,
             match_mode=match_mode,
+            chunk_filter=chunk_filter,
+            chunk_ranking=chunk_ranking,
+            ranking_batch_size=ranking_batch_size,
         )
         self.sites = sites
 
@@ -262,7 +455,7 @@ class FileNetP8Retriever(OpenDMARetriever):
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
-        similarity_top_k: int | None = None,
+        similarity_top_k: int = 5,
         include_no_content: bool = False,
         include_unhandled_content: bool = False,
         raise_on_error: bool = False,
@@ -272,6 +465,9 @@ class FileNetP8Retriever(OpenDMARetriever):
         objects: list[Any] | None = None,
         verbose: bool = False,
         match_mode: MatchMode = MatchMode.ANY,
+        chunk_filter: ChunkFilter = ChunkFilter.ANY,
+        chunk_ranking: ChunkRanking = ChunkRanking.NONE,
+        ranking_batch_size: int = 20,
     ) -> None:
         """Initialise the FileNet P8 retriever."""
         super().__init__(
@@ -292,6 +488,9 @@ class FileNetP8Retriever(OpenDMARetriever):
             objects=objects,
             verbose=verbose,
             match_mode=match_mode,
+            chunk_filter=chunk_filter,
+            chunk_ranking=chunk_ranking,
+            ranking_batch_size=ranking_batch_size,
         )
 
     _build_query_language: ClassVar[str] = "filenetp8:sql"
@@ -343,7 +542,7 @@ class DocumentumRetriever(OpenDMARetriever):
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
-        similarity_top_k: int | None = None,
+        similarity_top_k: int = 5,
         include_no_content: bool = False,
         include_unhandled_content: bool = False,
         raise_on_error: bool = False,
@@ -353,6 +552,9 @@ class DocumentumRetriever(OpenDMARetriever):
         objects: list[Any] | None = None,
         verbose: bool = False,
         match_mode: MatchMode = MatchMode.ANY,
+        chunk_filter: ChunkFilter = ChunkFilter.ANY,
+        chunk_ranking: ChunkRanking = ChunkRanking.NONE,
+        ranking_batch_size: int = 20,
     ) -> None:
         """Initialise the Documentum retriever."""
         super().__init__(
@@ -373,6 +575,9 @@ class DocumentumRetriever(OpenDMARetriever):
             objects=objects,
             verbose=verbose,
             match_mode=match_mode,
+            chunk_filter=chunk_filter,
+            chunk_ranking=chunk_ranking,
+            ranking_batch_size=ranking_batch_size,
         )
 
     _build_query_language: ClassVar[str] = "dctm:dql"
@@ -413,7 +618,7 @@ class OnBaseRetriever(OpenDMARetriever):
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
-        similarity_top_k: int | None = None,
+        similarity_top_k: int = 5,
         include_no_content: bool = False,
         include_unhandled_content: bool = False,
         raise_on_error: bool = False,
@@ -423,6 +628,9 @@ class OnBaseRetriever(OpenDMARetriever):
         objects: list[Any] | None = None,
         verbose: bool = False,
         match_mode: MatchMode = MatchMode.ANY,
+        chunk_filter: ChunkFilter = ChunkFilter.ANY,
+        chunk_ranking: ChunkRanking = ChunkRanking.NONE,
+        ranking_batch_size: int = 20,
     ) -> None:
         """Initialise the OnBase retriever."""
         super().__init__(
@@ -443,6 +651,9 @@ class OnBaseRetriever(OpenDMARetriever):
             objects=objects,
             verbose=verbose,
             match_mode=match_mode,
+            chunk_filter=chunk_filter,
+            chunk_ranking=chunk_ranking,
+            ranking_batch_size=ranking_batch_size,
         )
 
     _build_query_language: ClassVar[str] = "onbase:DocumentQuery"
@@ -479,6 +690,18 @@ class OnBaseRetriever(OpenDMARetriever):
 
 def _split_words(query: str) -> list[str]:
     return re.sub(r"\s+", " ", query).strip().split()
+
+
+def _tokenize(value: str) -> list[str]:
+    return re.findall(r"\w+", value.casefold(), flags=re.UNICODE)
+
+
+def _contains_phrase(content_tokens: list[str], query_tokens: list[str]) -> bool:
+    phrase_length = len(query_tokens)
+    return any(
+        content_tokens[index : index + phrase_length] == query_tokens
+        for index in range(len(content_tokens) - phrase_length + 1)
+    )
 
 
 def _quote_search_phrase(value: str) -> str:

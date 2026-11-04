@@ -7,7 +7,8 @@ import logging
 import mimetypes
 import tempfile
 import warnings
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,11 @@ from llama_index.core.utils import get_tqdm_iterable
 
 logger = logging.getLogger(__name__)
 _missing_readers_file_warning_emitted = False
+_ITERATOR_EXHAUSTED = object()
+
+
+def _next_or_exhausted(iterator: Iterator[Any]) -> Any:
+    return next(iterator, _ITERATOR_EXHAUSTED)
 
 
 def _try_loading_included_mimetype_formats() -> dict[str, type[BaseReader]]:  # pragma: no cover
@@ -524,12 +530,18 @@ class OpenDMAReader(BaseReader):
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, lambda: self.load_data(show_progress))
 
-    def iter_data(self, show_progress: bool = False) -> Generator[list[Document], Any, Any]:
-        """Load OpenDMA documents iteratively."""
+    def iter_data(
+        self,
+        show_progress: bool = False,
+        include_empty: bool = False,
+    ) -> Generator[list[Document], Any, Any]:
+        """Load OpenDMA documents iteratively, grouped by source document."""
         session = self._create_session()
 
         try:
-            opendma_documents = list(self._iter_opendma_documents(session))
+            opendma_documents: Iterable[Any] = self._iter_opendma_documents(session)
+            if show_progress:
+                opendma_documents = list(opendma_documents)
             iterable = get_tqdm_iterable(
                 opendma_documents,
                 show_progress=show_progress,
@@ -543,11 +555,30 @@ class OpenDMAReader(BaseReader):
                         f"Failed to load OpenDMA document {opendma_document.get_id()}",
                         exc,
                     )
-                    continue
-                if documents:
+                    documents = []
+                if documents or include_empty:
                     yield documents
         finally:
             session.close()
+
+    async def aiter_data(
+        self,
+        show_progress: bool = False,
+        include_empty: bool = False,
+    ) -> AsyncGenerator[list[Document], None]:
+        """Asynchronously load source-document groups without materializing all results."""
+        loop = asyncio.get_running_loop()
+        executor = ThreadPoolExecutor(max_workers=1)
+        iterator = self.iter_data(show_progress=show_progress, include_empty=include_empty)
+        try:
+            while True:
+                documents = await loop.run_in_executor(executor, _next_or_exhausted, iterator)
+                if documents is _ITERATOR_EXHAUSTED:
+                    break
+                yield documents
+        finally:
+            await loop.run_in_executor(executor, iterator.close)
+            executor.shutdown(wait=True)
 
 
 class AlfrescoReader(OpenDMAReader):

@@ -84,7 +84,7 @@ retriever = OpenDMARetriever(
     query_language="opendma:sfts",
 )
 
-nodes = retriever.retrieve("needle keyword")
+nodes = retriever.retrieve("needle keyword", chunk_query="needle keyword")
 ```
 
 The `OpenDMAToolSpec` provides various tools to allow agents to browse repository
