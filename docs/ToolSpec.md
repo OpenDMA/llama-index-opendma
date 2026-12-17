@@ -90,6 +90,36 @@ Create a separate tool spec for each user. Token renewal should retain the same
 user identity because the tool spec can return cached document text without
 another repository request.
 
+## Audit Correlation ID
+
+OpenDMA tools read audit settings from the LlamaIndex workflow `Context`.
+Keep a separate context for each conversation and provide an application-owned
+thread ID if you want to correlate requests across its turns.
+
+```python
+from llama_index.core.workflow import Context
+
+ctx = Context(agent)
+await ctx.store.set("thread_id", "chat-42")
+await ctx.store.set("opendma_correlation_id", "chat-42/turn-7")
+response = await agent.run(user_msg="Find the renewal contract", ctx=ctx)
+```
+
+The tools use `opendma_correlation_id` from the context, the tool spec's
+constructor `correlation_id`, an active `opendma.remote.audit_correlation_id()`
+scope, or the context's `thread_id`, in that order. With none of these, the
+header is absent. Update an explicit ID before the next turn when reusing the
+context. Omit the `opendma_correlation_id` key to use the normal fallbacks.
+
+- Set `OpenDMAToolSpec(..., correlation_id=None)` to disable the header for all
+  tools created by that spec.
+- Set the context's `opendma_correlation_id` to `None`, or set
+  `suppress_opendma_correlation_id` to `True`, to disable it for calls using
+  that context. These settings persist with the context until changed.
+
+The same options apply to all ECM-specific tool specs. Audit settings are
+carried by the workflow context and stay out of the model's tool schema.
+
 ## Tools
 
 Call `to_tool_list()` to get the list of LlamaIndex tools:

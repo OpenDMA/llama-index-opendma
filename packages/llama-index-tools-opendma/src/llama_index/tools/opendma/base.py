@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import fnmatch
 import json
 import re
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
+from enum import Enum
 from html import escape as escape_xml_text
 from time import monotonic
 from typing import Any
@@ -18,6 +21,7 @@ from llama_index.core.readers.base import BaseReader
 from llama_index.core.schema import Document
 from llama_index.core.tools import FunctionTool, ToolMetadata
 from llama_index.core.tools.tool_spec.base import SPEC_FUNCTION_TYPE, BaseToolSpec
+from llama_index.core.workflow import Context
 from llama_index.readers.opendma import OpenDMAReader
 from pydantic import BaseModel, Field, model_validator
 
@@ -26,6 +30,33 @@ from opendma.api import OdmaDocument, OdmaFolder, OdmaId, OdmaQName, OdmaType
 
 ScalarValue = str | int | float | bool | None
 MetadataValue = ScalarValue | list[ScalarValue]
+
+
+class _CorrelationDefault(Enum):
+    INHERIT = "inherit"
+
+
+_INHERIT = _CorrelationDefault.INHERIT
+
+
+@contextmanager
+def _tool_audit_scope(
+    default: str | None | _CorrelationDefault,
+    invocation: str | None | _CorrelationDefault,
+    thread_id: str | None,
+) -> Iterator[None]:
+    if default is None:
+        scope = opendma.remote.audit_correlation_id(None)
+    elif not isinstance(invocation, _CorrelationDefault):
+        scope = opendma.remote.audit_correlation_id(invocation)
+    elif isinstance(default, str):
+        scope = opendma.remote.audit_correlation_id(default)
+    elif thread_id is not None and not opendma.remote.has_audit_correlation_scope():
+        scope = opendma.remote.audit_correlation_id(thread_id)
+    else:
+        scope = nullcontext()
+    with scope:
+        yield
 
 
 class PropertyDescription(BaseModel):
@@ -224,6 +255,7 @@ class OpenDMAToolSpec(BaseToolSpec):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None | _CorrelationDefault = _INHERIT,
     ) -> None:
         if repository_id is None:
             raise ValueError("repository_id must be specified")
@@ -232,6 +264,7 @@ class OpenDMAToolSpec(BaseToolSpec):
         self.password = password
         self.access_token = access_token
         self.token_provider = token_provider
+        self.correlation_id = correlation_id
         self.repository_id = repository_id
         self.file_extractor_per_mimetype = file_extractor_per_mimetype
         self.child_page_size = child_page_size
@@ -257,7 +290,7 @@ class OpenDMAToolSpec(BaseToolSpec):
     ) -> list[FunctionTool]:
         """Return the OpenDMA tools exposed by this tool spec."""
         if spec_functions is not None or func_to_metadata_mapping is not None:
-            return super().to_tool_list(spec_functions, func_to_metadata_mapping)
+            return self._audited_custom_tools(spec_functions, func_to_metadata_mapping)
 
         return [
             self._function_tool(
@@ -299,13 +332,58 @@ class OpenDMAToolSpec(BaseToolSpec):
         fn: Any,
         fn_schema: type[BaseModel],
     ) -> FunctionTool:
-        return FunctionTool.from_defaults(
-            fn=fn,
-            tool_metadata=ToolMetadata(
+        return self._audited_function_tool(
+            ToolMetadata(
                 name=name,
                 description=description,
                 fn_schema=fn_schema,
             ),
+            fn=fn,
+        )
+
+    def _audited_custom_tools(
+        self,
+        spec_functions: list[SPEC_FUNCTION_TYPE] | None,
+        func_to_metadata_mapping: dict[str, ToolMetadata] | None,
+    ) -> list[FunctionTool]:
+        tools = super().to_tool_list(spec_functions, func_to_metadata_mapping)
+        return [
+            self._audited_function_tool(
+                tool.metadata, async_fn=tool.async_fn, context_parameter=tool.ctx_param_name
+            )
+            for tool in tools
+        ]
+
+    def _audited_function_tool(
+        self,
+        metadata: ToolMetadata,
+        *,
+        fn: Callable[..., Any] | None = None,
+        async_fn: Callable[..., Any] | None = None,
+        context_parameter: str | None = None,
+    ) -> FunctionTool:
+        async def call(*args: Any, ctx: Context, **kwargs: Any) -> Any:
+            invocation: str | None | _CorrelationDefault = _INHERIT
+            thread_id = None
+            if ctx is not None:
+                invocation = await ctx.store.get("opendma_correlation_id", default=_INHERIT)
+                if await ctx.store.get("suppress_opendma_correlation_id", default=False) is True:
+                    invocation = None
+                thread_id = await ctx.store.get("thread_id", default=None)
+            with _tool_audit_scope(
+                self.correlation_id, invocation, thread_id if isinstance(thread_id, str) else None
+            ):
+                if async_fn is not None:
+                    if context_parameter is not None:
+                        kwargs[context_parameter] = ctx
+                    return await async_fn(*args, **kwargs)
+                assert fn is not None
+                return await asyncio.to_thread(fn, *args, **kwargs)
+
+        # FunctionTool inspects the annotation without evaluating forward references.
+        call.__annotations__["ctx"] = Context
+        return FunctionTool.from_defaults(
+            async_fn=call, tool_metadata=metadata, partial_params={"ctx": None}
         )
 
     def opendma_get_metadata(
@@ -818,6 +896,7 @@ class _SearchToolSpec(OpenDMAToolSpec):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None | _CorrelationDefault = _INHERIT,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
@@ -825,6 +904,7 @@ class _SearchToolSpec(OpenDMAToolSpec):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -844,7 +924,7 @@ class _SearchToolSpec(OpenDMAToolSpec):
     ) -> list[FunctionTool]:
         """Return OpenDMA tools plus a platform-specific search tool."""
         if spec_functions is not None or func_to_metadata_mapping is not None:
-            return super().to_tool_list(spec_functions, func_to_metadata_mapping)
+            return self._audited_custom_tools(spec_functions, func_to_metadata_mapping)
 
         return [
             *super().to_tool_list(),
@@ -942,6 +1022,7 @@ class AlfrescoToolSpec(_SearchToolSpec):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None | _CorrelationDefault = _INHERIT,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
@@ -949,6 +1030,7 @@ class AlfrescoToolSpec(_SearchToolSpec):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -969,7 +1051,7 @@ class AlfrescoToolSpec(_SearchToolSpec):
     ) -> list[FunctionTool]:
         """Return OpenDMA tools plus Alfresco-specific tools."""
         if spec_functions is not None or func_to_metadata_mapping is not None:
-            return super().to_tool_list(spec_functions, func_to_metadata_mapping)
+            return self._audited_custom_tools(spec_functions, func_to_metadata_mapping)
 
         return [
             *super().to_tool_list(),
@@ -1111,6 +1193,7 @@ class FileNetP8ToolSpec(_SearchToolSpec):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None | _CorrelationDefault = _INHERIT,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
@@ -1118,6 +1201,7 @@ class FileNetP8ToolSpec(_SearchToolSpec):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -1207,6 +1291,7 @@ class DocumentumToolSpec(_SearchToolSpec):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None | _CorrelationDefault = _INHERIT,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
@@ -1214,6 +1299,7 @@ class DocumentumToolSpec(_SearchToolSpec):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -1296,6 +1382,7 @@ class OnBaseToolSpec(_SearchToolSpec):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None | _CorrelationDefault = _INHERIT,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
@@ -1303,6 +1390,7 @@ class OnBaseToolSpec(_SearchToolSpec):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,

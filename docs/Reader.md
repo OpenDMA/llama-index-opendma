@@ -89,6 +89,25 @@ provider runs in a worker thread. Use a thread-safe token manager if it is
 shared across concurrent reads. The remote client raises `ValueError` when a
 session opens with both OAuth options or with OAuth and Basic credentials.
 
+## Audit Correlation ID
+
+Set `correlation_id` on `OpenDMAReader` or `AlfrescoReader` to send one audit
+ID with all OpenDMA requests during reading.
+
+```python
+reader = OpenDMAReader(
+    endpoint="https://ecm.example.com/opendma",
+    repository_id="my-repository",
+    document_ids=["doc-1"],
+    correlation_id="ingestion/job-42",
+)
+documents = reader.load_data()
+```
+
+The ID applies to synchronous, asynchronous, and grouped iteration. When no
+ID is configured, an active `opendma.remote.audit_correlation_id()` scope is
+used. The remote client sends the value in `X-Correlation-ID`.
+
 ## Reading Strategies
 
 `OpenDMAReader` can load documents by document ID:

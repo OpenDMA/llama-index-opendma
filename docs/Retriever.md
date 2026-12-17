@@ -100,6 +100,24 @@ See [reader authentication](Reader.md#authentication) for the provider signature
 renewal behavior, and an example. During async retrieval the provider runs in a
 worker thread.
 
+## Audit Correlation ID
+
+All OpenDMA retrievers accept a constructor default `correlation_id`.
+Override it for one call with `retrieve(..., correlation_id=...)` or
+`aretrieve(..., correlation_id=...)`.
+
+```python
+retriever = AlfrescoRetriever(
+    endpoint="https://ecm.example.com/opendma",
+    correlation_id="job/default",
+)
+nodes = retriever.retrieve("contract renewal", correlation_id="chat/turn-42")
+```
+
+The per-call ID takes precedence over the constructor default, which takes
+precedence over a surrounding `opendma.remote.audit_correlation_id()` scope.
+The reader uses the selected ID for discovery, search, and content downloads.
+
 ## Options
 
 Required constructor arguments:

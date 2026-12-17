@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from html import escape as escape_xml_text
 from typing import Any, ClassVar
@@ -53,6 +53,7 @@ class OpenDMAQueryBundle(QueryBundle):
     """LlamaIndex query bundle with a separate chunk post-processing query."""
 
     chunk_query: str | None = None
+    correlation_id: str | None = None
 
 
 class OpenDMARetriever(BaseRetriever):
@@ -91,6 +92,7 @@ class OpenDMARetriever(BaseRetriever):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Initialise the OpenDMA retriever.
 
@@ -118,6 +120,7 @@ class OpenDMARetriever(BaseRetriever):
         self.password = password
         self.access_token = access_token
         self.token_provider = token_provider
+        self.correlation_id = correlation_id
         self.repository_id = repository_id
         self.query_language = query_language
         self.match_mode = MatchMode(match_mode)
@@ -137,10 +140,11 @@ class OpenDMARetriever(BaseRetriever):
         str_or_query_bundle: QueryType,
         *,
         chunk_query: str | None = None,
+        correlation_id: str | None = None,
     ) -> list[NodeWithScore]:
         """Retrieve nodes, optionally using separate text for chunk post-processing."""
         return super().retrieve(
-            self._query_bundle_with_chunk_query(str_or_query_bundle, chunk_query)
+            self._query_bundle_with_options(str_or_query_bundle, chunk_query, correlation_id)
         )
 
     async def aretrieve(
@@ -148,27 +152,40 @@ class OpenDMARetriever(BaseRetriever):
         str_or_query_bundle: QueryType,
         *,
         chunk_query: str | None = None,
+        correlation_id: str | None = None,
     ) -> list[NodeWithScore]:
         """Asynchronously retrieve nodes with optional chunk post-processing text."""
         return await super().aretrieve(
-            self._query_bundle_with_chunk_query(str_or_query_bundle, chunk_query)
+            self._query_bundle_with_options(str_or_query_bundle, chunk_query, correlation_id)
         )
 
-    def _query_bundle_with_chunk_query(
+    def _query_bundle_with_options(
         self,
         query: QueryType,
         chunk_query: str | None,
+        correlation_id: str | None,
     ) -> QueryType:
-        if chunk_query is None:
+        if chunk_query is None and correlation_id is None:
             return query
+        if isinstance(query, OpenDMAQueryBundle):
+            return replace(
+                query,
+                chunk_query=chunk_query if chunk_query is not None else query.chunk_query,
+                correlation_id=(
+                    correlation_id if correlation_id is not None else query.correlation_id
+                ),
+            )
         if isinstance(query, str):
-            return OpenDMAQueryBundle(query_str=query, chunk_query=chunk_query)
+            return OpenDMAQueryBundle(
+                query_str=query, chunk_query=chunk_query, correlation_id=correlation_id
+            )
         return OpenDMAQueryBundle(
             query_str=query.query_str,
             image_path=query.image_path,
             custom_embedding_strs=query.custom_embedding_strs,
             embedding=query.embedding,
             chunk_query=chunk_query,
+            correlation_id=correlation_id,
         )
 
     _build_query_language: ClassVar[str | None] = None
@@ -201,6 +218,7 @@ class OpenDMARetriever(BaseRetriever):
             password=self.password,
             access_token=self.access_token,
             token_provider=self.token_provider,
+            correlation_id=self.correlation_id,
             repository_id=self.repository_id,
             query=query,
             query_language=query_language,
@@ -301,6 +319,8 @@ class OpenDMARetriever(BaseRetriever):
 
     def _retrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
         reader = self._create_reader(*self._prepare_query(query_bundle.query_str))
+        if isinstance(query_bundle, OpenDMAQueryBundle) and query_bundle.correlation_id is not None:
+            reader.correlation_id = query_bundle.correlation_id
         query_tokens = self._post_processing_tokens(query_bundle)
         results: list[NodeWithScore] = []
         groups = reader.iter_data(include_empty=True)
@@ -335,6 +355,8 @@ class OpenDMARetriever(BaseRetriever):
 
     async def _aretrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
         reader = self._create_reader(*self._prepare_query(query_bundle.query_str))
+        if isinstance(query_bundle, OpenDMAQueryBundle) and query_bundle.correlation_id is not None:
+            reader.correlation_id = query_bundle.correlation_id
         query_tokens = self._post_processing_tokens(query_bundle)
         results: list[NodeWithScore] = []
         groups = reader.aiter_data(include_empty=True)
@@ -404,6 +426,7 @@ class AlfrescoRetriever(OpenDMARetriever):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Initialise the Alfresco retriever."""
         if sites is not None:
@@ -416,6 +439,7 @@ class AlfrescoRetriever(OpenDMARetriever):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
@@ -490,6 +514,7 @@ class FileNetP8Retriever(OpenDMARetriever):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Initialise the FileNet P8 retriever."""
         super().__init__(
@@ -498,6 +523,7 @@ class FileNetP8Retriever(OpenDMARetriever):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
@@ -582,6 +608,7 @@ class DocumentumRetriever(OpenDMARetriever):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Initialise the Documentum retriever."""
         super().__init__(
@@ -590,6 +617,7 @@ class DocumentumRetriever(OpenDMARetriever):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
@@ -663,6 +691,7 @@ class OnBaseRetriever(OpenDMARetriever):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Initialise the OnBase retriever."""
         super().__init__(
@@ -671,6 +700,7 @@ class OnBaseRetriever(OpenDMARetriever):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,

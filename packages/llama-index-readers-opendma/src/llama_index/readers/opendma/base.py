@@ -9,6 +9,7 @@ import tempfile
 import warnings
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context, copy_context
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,16 @@ from llama_index.core.utils import get_tqdm_iterable
 logger = logging.getLogger(__name__)
 _missing_readers_file_warning_emitted = False
 _ITERATOR_EXHAUSTED = object()
+
+
+def _request_context(correlation_id: str | None) -> Context:
+    if correlation_id is None:
+        return copy_context()
+
+    from opendma.remote import audit_correlation_id
+
+    with audit_correlation_id(correlation_id):
+        return copy_context()
 
 
 def _next_or_exhausted(iterator: Iterator[Any]) -> Any:
@@ -143,6 +154,7 @@ class OpenDMAReader(BaseReader):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Initialise the OpenDMA reader.
 
@@ -185,6 +197,7 @@ class OpenDMAReader(BaseReader):
         self.password = password
         self.access_token = access_token
         self.token_provider = token_provider
+        self.correlation_id = correlation_id
         self.repository_id = repository_id
         self.document_ids = document_ids
         self.folder_ids = folder_ids
@@ -540,8 +553,7 @@ class OpenDMAReader(BaseReader):
 
     async def aload_data(self, show_progress: bool = False) -> list[Document]:
         """Load OpenDMA documents asynchronously."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, lambda: self.load_data(show_progress))
+        return await asyncio.to_thread(self.load_data, show_progress)
 
     def iter_data(
         self,
@@ -549,6 +561,21 @@ class OpenDMAReader(BaseReader):
         include_empty: bool = False,
     ) -> Generator[list[Document], Any, Any]:
         """Load OpenDMA documents iteratively, grouped by source document."""
+        context = _request_context(self.correlation_id)
+        iterator = self._iter_data(show_progress, include_empty)
+        try:
+            while True:
+                try:
+                    item = context.run(next, iterator)
+                except StopIteration:
+                    break
+                yield item
+        finally:
+            context.run(iterator.close)
+
+    def _iter_data(
+        self, show_progress: bool, include_empty: bool
+    ) -> Generator[list[Document], None, None]:
         session = self._create_session()
 
         try:
@@ -582,16 +609,21 @@ class OpenDMAReader(BaseReader):
         """Asynchronously load source-document groups without materializing all results."""
         loop = asyncio.get_running_loop()
         executor = ThreadPoolExecutor(max_workers=1)
+        context = copy_context()
         iterator = self.iter_data(show_progress=show_progress, include_empty=include_empty)
         try:
             while True:
-                documents = await loop.run_in_executor(executor, _next_or_exhausted, iterator)
+                documents = await loop.run_in_executor(
+                    executor, context.run, _next_or_exhausted, iterator
+                )
                 if documents is _ITERATOR_EXHAUSTED:
                     break
                 yield documents
         finally:
-            await loop.run_in_executor(executor, iterator.close)
-            executor.shutdown(wait=True)
+            try:
+                await loop.run_in_executor(executor, context.run, iterator.close)
+            finally:
+                executor.shutdown(wait=True)
 
 
 class AlfrescoReader(OpenDMAReader):
@@ -625,6 +657,7 @@ class AlfrescoReader(OpenDMAReader):
         *,
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
+        correlation_id: str | None = None,
     ) -> None:
         """Initialise the Alfresco reader.
 
@@ -671,6 +704,7 @@ class AlfrescoReader(OpenDMAReader):
             password=password,
             access_token=access_token,
             token_provider=token_provider,
+            correlation_id=correlation_id,
             repository_id=repository_id,
             document_ids=document_ids,
             folder_ids=folder_ids,
