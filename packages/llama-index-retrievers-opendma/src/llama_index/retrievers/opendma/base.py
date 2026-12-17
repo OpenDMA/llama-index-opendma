@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from html import escape as escape_xml_text
@@ -69,9 +69,9 @@ class OpenDMARetriever(BaseRetriever):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
-        repository_id: str,
+        username: str | None = None,
+        password: str | None = None,
+        repository_id: str | None = None,
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
@@ -88,8 +88,16 @@ class OpenDMARetriever(BaseRetriever):
         chunk_filter: ChunkFilter = ChunkFilter.ANY,
         chunk_ranking: ChunkRanking = ChunkRanking.NONE,
         ranking_batch_size: int = 20,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
-        """Initialise the OpenDMA retriever."""
+        """Initialise the OpenDMA retriever.
+
+        For OAuth, omit username and password and supply either access_token or
+        a synchronous token_provider. The reader forwards these options to the
+        remote client, which handles token renewal.
+        """
         if similarity_top_k <= 0:
             raise ValueError("similarity_top_k must be greater than 0")
         chunk_ranking = ChunkRanking(chunk_ranking)
@@ -103,9 +111,13 @@ class OpenDMARetriever(BaseRetriever):
             verbose=verbose,
         )
 
+        if repository_id is None:
+            raise ValueError("repository_id must be specified")
         self.endpoint = endpoint
         self.username = username
         self.password = password
+        self.access_token = access_token
+        self.token_provider = token_provider
         self.repository_id = repository_id
         self.query_language = query_language
         self.match_mode = MatchMode(match_mode)
@@ -187,6 +199,8 @@ class OpenDMARetriever(BaseRetriever):
             endpoint=self.endpoint,
             username=self.username,
             password=self.password,
+            access_token=self.access_token,
+            token_provider=self.token_provider,
             repository_id=self.repository_id,
             query=query,
             query_language=query_language,
@@ -367,8 +381,8 @@ class AlfrescoRetriever(OpenDMARetriever):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         repository_id: str = "Alfresco",
         query_language: str | None = None,
         sites: list[str] | None = None,
@@ -387,6 +401,9 @@ class AlfrescoRetriever(OpenDMARetriever):
         chunk_filter: ChunkFilter = ChunkFilter.ANY,
         chunk_ranking: ChunkRanking = ChunkRanking.NONE,
         ranking_batch_size: int = 20,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         """Initialise the Alfresco retriever."""
         if sites is not None:
@@ -397,6 +414,8 @@ class AlfrescoRetriever(OpenDMARetriever):
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
@@ -449,9 +468,9 @@ class FileNetP8Retriever(OpenDMARetriever):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
-        repository_id: str,
+        username: str | None = None,
+        password: str | None = None,
+        repository_id: str | None = None,
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
@@ -468,12 +487,17 @@ class FileNetP8Retriever(OpenDMARetriever):
         chunk_filter: ChunkFilter = ChunkFilter.ANY,
         chunk_ranking: ChunkRanking = ChunkRanking.NONE,
         ranking_batch_size: int = 20,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         """Initialise the FileNet P8 retriever."""
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
@@ -536,9 +560,9 @@ class DocumentumRetriever(OpenDMARetriever):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
-        repository_id: str,
+        username: str | None = None,
+        password: str | None = None,
+        repository_id: str | None = None,
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
@@ -555,12 +579,17 @@ class DocumentumRetriever(OpenDMARetriever):
         chunk_filter: ChunkFilter = ChunkFilter.ANY,
         chunk_ranking: ChunkRanking = ChunkRanking.NONE,
         ranking_batch_size: int = 20,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         """Initialise the Documentum retriever."""
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
@@ -612,9 +641,9 @@ class OnBaseRetriever(OpenDMARetriever):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
-        repository_id: str,
+        username: str | None = None,
+        password: str | None = None,
+        repository_id: str | None = None,
         query_language: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         transformations: list[TransformComponent] | None = None,
@@ -631,12 +660,17 @@ class OnBaseRetriever(OpenDMARetriever):
         chunk_filter: ChunkFilter = ChunkFilter.ANY,
         chunk_ranking: ChunkRanking = ChunkRanking.NONE,
         ranking_batch_size: int = 20,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         """Initialise the OnBase retriever."""
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             query_language=query_language,
             file_extractor_per_mimetype=file_extractor_per_mimetype,

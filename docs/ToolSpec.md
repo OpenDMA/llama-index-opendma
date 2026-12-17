@@ -60,6 +60,36 @@ parameters:
 - `read_text_cache_max_objects`: Cache size in number of documents. Default `32`.
 - `read_text_cache_ttl_seconds`: Duration in seconds after which documents in cache are re-read. Default 6 hours `21600`.
 
+## Authentication
+
+`OpenDMAToolSpec` and the Alfresco, FileNet P8, Documentum, and OnBase tool specs
+accept an OAuth 2.0 access token or token provider. Omit `username` and
+`password` when using OAuth. Configure credentials on the tool spec so each
+repository request, including document text loading, uses that authentication.
+The agent's tool inputs do not include credentials.
+
+```python
+import os
+
+from llama_index.tools.opendma import OpenDMAToolSpec
+
+tool_spec = OpenDMAToolSpec(
+    endpoint="https://ecm.example.com/opendma",
+    repository_id="my-repository",
+    access_token=os.environ["OPENDMA_ACCESS_TOKEN"],
+)
+tools = tool_spec.to_tool_list()
+```
+
+For automatic renewal, replace `access_token` with
+`token_provider=provide_token`. See [reader authentication](Reader.md#authentication)
+for the synchronous provider signature and renewal behavior. Use a thread-safe
+token manager if tools share it across concurrent calls.
+
+Create a separate tool spec for each user. Token renewal should retain the same
+user identity because the tool spec can return cached document text without
+another repository request.
+
 ## Tools
 
 Call `to_tool_list()` to get the list of LlamaIndex tools:

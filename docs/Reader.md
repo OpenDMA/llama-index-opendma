@@ -40,6 +40,55 @@ reader = OpenDMAReader(
 documents = reader.load_data()
 ```
 
+## Authentication
+
+`OpenDMAReader` and `AlfrescoReader` support Basic authentication and OAuth 2.0.
+For Basic authentication, pass `username` and `password`. For OAuth, omit both
+and pass either `access_token` or `token_provider`. Your application handles
+sign-in and obtains an access token intended for the OpenDMA service.
+
+```python
+import os
+
+from llama_index.readers.opendma import OpenDMAReader
+
+reader = OpenDMAReader(
+    endpoint="https://ecm.example.com/opendma",
+    repository_id="my-repository",
+    document_ids=["doc-1"],
+    access_token=os.environ["OPENDMA_ACCESS_TOKEN"],
+)
+documents = reader.load_data()
+```
+
+A static access token expires without automatic renewal. To renew tokens during
+reading, pass a synchronous `Callable[[bool], str]` as `token_provider`. It
+receives `False` for normal requests and can return a cached token or renew one
+that is about to expire. On a `401` response with a Bearer challenge, the remote
+client calls the provider with `True` and retries once if the token changes.
+
+```python
+from llama_index.readers.opendma import AlfrescoReader
+
+
+def provide_token(force_refresh: bool) -> str:
+    # token_manager is supplied by your application or authentication library.
+    return token_manager.get_access_token(force_refresh=force_refresh)
+
+
+reader = AlfrescoReader(
+    endpoint="https://ecm.example.com/opendma",
+    sites=["swsdp"],
+    token_provider=provide_token,
+)
+documents = reader.load_data()
+```
+
+Both OAuth options work with sync and async reading. During async reads, the
+provider runs in a worker thread. Use a thread-safe token manager if it is
+shared across concurrent reads. The remote client raises `ValueError` when a
+session opens with both OAuth options or with OAuth and Basic credentials.
+
 ## Reading Strategies
 
 `OpenDMAReader` can load documents by document ID:

@@ -112,6 +112,12 @@ response = await agent.run("Where can I find the latest meeting notes of project
 print(response)
 ```
 
+Readers, retrievers, and tool specs accept OAuth 2.0 access tokens and
+synchronous token providers. Omit `username` and `password` and pass either
+`access_token` or `token_provider`. See the authentication examples for
+[readers](docs/Reader.md#authentication), [retrievers](docs/Retriever.md#authentication),
+and [tool specs](docs/ToolSpec.md#authentication).
+
 ## Documentation
 
 - [Tutorials](https://github.com/OpenDMA/llama-index-opendma/blob/main/docs/tutorials/README.md)

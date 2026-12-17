@@ -75,17 +75,43 @@ into nodes. If transformations split a repository document into several nodes,
 each node counts as one returned LlamaIndex `NodeWithScore`. Once the limit is
 reached, the retriever stops consuming additional OpenDMA search results.
 
+## Authentication
+
+`OpenDMARetriever` and the Alfresco, FileNet P8, Documentum, and OnBase retrievers
+accept `access_token` or `token_provider`. Omit `username` and `password` when
+using OAuth. The retriever passes the selected option to its reader for both
+`retrieve()` and `aretrieve()`.
+
+```python
+import os
+
+from llama_index.retrievers.opendma import AlfrescoRetriever
+
+retriever = AlfrescoRetriever(
+    endpoint="https://ecm.example.com/opendma",
+    access_token=os.environ["OPENDMA_ACCESS_TOKEN"],
+)
+nodes = retriever.retrieve("website design")
+```
+
+For automatic renewal, replace `access_token` with
+`token_provider=provide_token`, where `provide_token` is a synchronous callable.
+See [reader authentication](Reader.md#authentication) for the provider signature,
+renewal behavior, and an example. During async retrieval the provider runs in a
+worker thread.
+
 ## Options
 
 Required constructor arguments:
 
 - `endpoint`: OpenDMA REST service endpoint
-- `username`: username for authentication
-- `password`: password for authentication
 - `repository_id`: ID of the OpenDMA repository
 
 Optional arguments:
 
+- `username`, `password`: Basic authentication credentials. Omit for OAuth.
+- `access_token`: OAuth 2.0 access token for the OpenDMA service.
+- `token_provider`: Synchronous callable returning an access token.
 - `query_language`: defaults to `None` for platform-specific query construction.
   Set a language to pass the input query through unchanged. The generic
   `OpenDMARetriever` requires an explicit language when retrieving.

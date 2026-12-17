@@ -7,7 +7,7 @@ import fnmatch
 import json
 import re
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 from html import escape as escape_xml_text
@@ -200,26 +200,38 @@ class _ReadTextCacheEntry:
 
 
 class OpenDMAToolSpec(BaseToolSpec):
-    """Create read-only LlamaIndex tools for a fixed OpenDMA repository."""
+    """Create read-only LlamaIndex tools for a fixed OpenDMA repository.
+
+    For OAuth, omit username and password and supply either access_token or a
+    synchronous token_provider. The remote client handles token renewal.
+    Configure credentials on the tool spec rather than as tool inputs.
+    """
 
     spec_functions: list[SPEC_FUNCTION_TYPE] = []
 
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
-        repository_id: str,
+        username: str | None = None,
+        password: str | None = None,
+        repository_id: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         child_page_size: int = 50,
         read_chunk_page_size: int = 3,
         read_text_cache_enabled: bool = True,
         read_text_cache_max_objects: int = 32,
         read_text_cache_ttl_seconds: int | None = 21600,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
+        if repository_id is None:
+            raise ValueError("repository_id must be specified")
         self.endpoint = endpoint
         self.username = username
         self.password = password
+        self.access_token = access_token
+        self.token_provider = token_provider
         self.repository_id = repository_id
         self.file_extractor_per_mimetype = file_extractor_per_mimetype
         self.child_page_size = child_page_size
@@ -521,6 +533,8 @@ class OpenDMAToolSpec(BaseToolSpec):
             endpoint=self.endpoint,
             username=self.username,
             password=self.password,
+            access_token=self.access_token,
+            token_provider=self.token_provider,
             repository_id=self.repository_id,
             document_ids=[object_id],
             file_extractor_per_mimetype=self.file_extractor_per_mimetype,
@@ -594,6 +608,8 @@ class OpenDMAToolSpec(BaseToolSpec):
             endpoint=self.endpoint,
             username=self.username,
             password=self.password,
+            access_token=self.access_token,
+            token_provider=self.token_provider,
         )
 
     def _repository_id(self) -> OdmaId:
@@ -789,9 +805,9 @@ class _SearchToolSpec(OpenDMAToolSpec):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
-        repository_id: str,
+        username: str | None = None,
+        password: str | None = None,
+        repository_id: str | None = None,
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         child_page_size: int = 50,
         read_chunk_page_size: int = 3,
@@ -799,11 +815,16 @@ class _SearchToolSpec(OpenDMAToolSpec):
         read_text_cache_enabled: bool = True,
         read_text_cache_max_objects: int = 32,
         read_text_cache_ttl_seconds: int | None = 21600,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -907,8 +928,8 @@ class AlfrescoToolSpec(_SearchToolSpec):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         repository_id: str = "Alfresco",
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         child_page_size: int = 50,
@@ -918,11 +939,16 @@ class AlfrescoToolSpec(_SearchToolSpec):
         read_text_cache_max_objects: int = 32,
         read_text_cache_ttl_seconds: int | None = 21600,
         site_page_size: int = 50,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -1072,8 +1098,8 @@ class FileNetP8ToolSpec(_SearchToolSpec):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         repository_id: str = "FileNetP8",
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         child_page_size: int = 50,
@@ -1082,11 +1108,16 @@ class FileNetP8ToolSpec(_SearchToolSpec):
         read_text_cache_enabled: bool = True,
         read_text_cache_max_objects: int = 32,
         read_text_cache_ttl_seconds: int | None = 21600,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -1163,8 +1194,8 @@ class DocumentumToolSpec(_SearchToolSpec):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         repository_id: str = "Documentum",
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         child_page_size: int = 50,
@@ -1173,11 +1204,16 @@ class DocumentumToolSpec(_SearchToolSpec):
         read_text_cache_enabled: bool = True,
         read_text_cache_max_objects: int = 32,
         read_text_cache_ttl_seconds: int | None = 21600,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,
@@ -1247,8 +1283,8 @@ class OnBaseToolSpec(_SearchToolSpec):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         repository_id: str = "OnBase",
         file_extractor_per_mimetype: dict[str, BaseReader] | None = None,
         child_page_size: int = 50,
@@ -1257,11 +1293,16 @@ class OnBaseToolSpec(_SearchToolSpec):
         read_text_cache_enabled: bool = True,
         read_text_cache_max_objects: int = 32,
         read_text_cache_ttl_seconds: int | None = 21600,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         super().__init__(
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             file_extractor_per_mimetype=file_extractor_per_mimetype,
             child_page_size=child_page_size,

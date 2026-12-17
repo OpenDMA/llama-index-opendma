@@ -124,9 +124,9 @@ class OpenDMAReader(BaseReader):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
-        repository_id: str,
+        username: str | None = None,
+        password: str | None = None,
+        repository_id: str | None = None,
         document_ids: list[str] | None = None,
         folder_ids: list[str] | None = None,
         recursive: bool = False,
@@ -140,13 +140,20 @@ class OpenDMAReader(BaseReader):
         raise_on_error: bool = False,
         metadata_fn: Callable[[Any], dict[str, Any]] | None = None,
         _allow_no_source: bool = False,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         """Initialise the OpenDMA reader.
 
         Args:
             endpoint: OpenDMA REST service endpoint.
-            username: Username for authentication.
-            password: Password for authentication.
+            username: Optional username for Basic authentication. Omit for OAuth.
+            password: Optional password for Basic authentication. Omit for OAuth.
+            access_token: OAuth access token for the OpenDMA service.
+            token_provider: Synchronous callable receiving a force-refresh boolean
+                and returning an access token. Called in a worker thread during
+                async reading. Use only one authentication mode.
             repository_id: ID of the OpenDMA repository.
             document_ids: Optional document IDs to load.
             folder_ids: Optional folder IDs to load documents from.
@@ -171,9 +178,13 @@ class OpenDMAReader(BaseReader):
         if query and not query_language:
             raise ValueError("query_language must be specified when query is provided.")
 
+        if repository_id is None:
+            raise ValueError("repository_id must be specified")
         self.endpoint = endpoint
         self.username = username
         self.password = password
+        self.access_token = access_token
+        self.token_provider = token_provider
         self.repository_id = repository_id
         self.document_ids = document_ids
         self.folder_ids = folder_ids
@@ -204,6 +215,8 @@ class OpenDMAReader(BaseReader):
             endpoint=self.endpoint,
             username=self.username,
             password=self.password,
+            access_token=self.access_token,
+            token_provider=self.token_provider,
         )
 
     @staticmethod
@@ -593,8 +606,8 @@ class AlfrescoReader(OpenDMAReader):
     def __init__(
         self,
         endpoint: str,
-        username: str,
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         repository_id: str = "Alfresco",
         document_ids: list[str] | None = None,
         folder_ids: list[str] | None = None,
@@ -609,13 +622,20 @@ class AlfrescoReader(OpenDMAReader):
         include_unhandled_content: bool = False,
         raise_on_error: bool = False,
         metadata_fn: Callable[[Any], dict[str, Any]] | None = None,
+        *,
+        access_token: str | None = None,
+        token_provider: Callable[[bool], str] | None = None,
     ) -> None:
         """Initialise the Alfresco reader.
 
         Args:
             endpoint: OpenDMA REST service endpoint.
-            username: Username for authentication.
-            password: Password for authentication.
+            username: Optional username for Basic authentication. Omit for OAuth.
+            password: Optional password for Basic authentication. Omit for OAuth.
+            access_token: OAuth access token for the OpenDMA service.
+            token_provider: Synchronous callable receiving a force-refresh boolean
+                and returning an access token. Called in a worker thread during
+                async reading. Use only one authentication mode.
             repository_id: OpenDMA repository ID. Defaults to ``"Alfresco"``.
             document_ids: Optional document IDs to load.
             folder_ids: Optional folder IDs to load documents from.
@@ -649,6 +669,8 @@ class AlfrescoReader(OpenDMAReader):
             endpoint=endpoint,
             username=username,
             password=password,
+            access_token=access_token,
+            token_provider=token_provider,
             repository_id=repository_id,
             document_ids=document_ids,
             folder_ids=folder_ids,
