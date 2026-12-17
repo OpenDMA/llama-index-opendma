@@ -421,6 +421,19 @@ class FakeOdmaSession(OdmaSession):
                 return obj
         raise OdmaServiceException(f"Object not found: {object_id}")
 
+    def get_object_by_path(
+        self,
+        repository_id: OdmaId,
+        path: str,
+        property_names: list[OdmaQName] | None,
+    ) -> OdmaObject:
+        _ = repository_id, path, property_names
+        raise RuntimeError("get_object_by_path is not implemented for this test")
+
+    def get_type(self, repository_id: OdmaId, classOrAspectName: OdmaQName) -> OdmaClass:
+        _ = repository_id, classOrAspectName
+        raise RuntimeError("get_type is not implemented for this test")
+
     def search(
         self,
         repository_id: OdmaId,
