@@ -3,13 +3,73 @@
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 from llama_index.core.readers.base import BaseReader
 from llama_index.core.schema import Document
 from llama_index.readers.opendma import AlfrescoReader, OpenDMAReader
+from opendma.api import OdmaDataContentElement, OdmaDocument, OdmaFolder, OdmaId, OdmaQName
+
+
+@pytest.mark.parametrize("reader_class", [OpenDMAReader, AlfrescoReader])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_reads_document_and_recursive_folder_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    reader_class: type[OpenDMAReader],
+    asynchronous: bool,
+) -> None:
+    document_path = "/Finance/Résumé 100%.txt"
+    folder_path = "/Finance/Policy & Review"
+
+    def make_document(object_id: str) -> Mock:
+        document = Mock(spec=OdmaDocument)
+        document.get_id.return_value = OdmaId(object_id)
+        document.get_odma_class.return_value.get_qname.return_value = OdmaQName.from_string(
+            "opendma:Document"
+        )
+        document.get_odma_class.return_value.get_properties.return_value = []
+        element = Mock(spec=OdmaDataContentElement)
+        element.get_content_type.return_value = "text/plain"
+        element.get_file_name.return_value = f"{object_id}.txt"
+        element.get_content.return_value.get_stream.return_value = BytesIO(object_id.encode())
+        document.get_primary_content_element.return_value = element
+        return document
+
+    subfolder = Mock(spec=OdmaFolder)
+    subfolder.get_containees.return_value = [make_document("nested")]
+    subfolder.get_sub_folders.return_value = []
+    folder = Mock(spec=OdmaFolder)
+    folder.get_containees.return_value = []
+    folder.get_sub_folders.return_value = [subfolder]
+    session = Mock()
+    session.get_object_by_path.side_effect = [make_document("by-path"), folder]
+    reader = reader_class(
+        endpoint="http://localhost/opendma",
+        repository_id="repo",
+        document_paths=[document_path],
+        folder_paths=[folder_path],
+        recursive=True,
+        raise_on_error=True,
+    )
+    monkeypatch.setattr(reader, "_create_session", lambda: session)
+
+    async def read_groups() -> list[Document]:
+        return [document async for group in reader.aiter_data() for document in group]
+
+    documents = asyncio.run(read_groups()) if asynchronous else reader.load_data()
+
+    assert [doc.text for doc in documents] == ["by-path", "nested"]
+    assert [doc.metadata["opendma_id"] for doc in documents] == ["by-path", "nested"]
+    session.get_object.assert_not_called()
+    assert session.get_object_by_path.call_args_list == [
+        call(OdmaId("repo"), document_path, None),
+        call(OdmaId("repo"), folder_path, None),
+    ]
+    session.close.assert_called_once_with()
 
 
 class BinaryReader(BaseReader):

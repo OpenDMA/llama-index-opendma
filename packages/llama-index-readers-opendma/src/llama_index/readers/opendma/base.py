@@ -155,6 +155,8 @@ class OpenDMAReader(BaseReader):
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
         correlation_id: str | None = None,
+        document_paths: list[str] | None = None,
+        folder_paths: list[str] | None = None,
     ) -> None:
         """Initialise the OpenDMA reader.
 
@@ -182,11 +184,18 @@ class OpenDMAReader(BaseReader):
                 types as empty documents with ``content_state="Unsupported"``.
             raise_on_error: Whether to raise when a document cannot be loaded.
             metadata_fn: Optional callable for adding custom document metadata.
+            document_paths: Optional repository paths of documents to read.
+            folder_paths: Optional repository paths of folders to read.
         """
         super().__init__()
 
-        if not _allow_no_source and not document_ids and not folder_ids and not query:
-            raise ValueError("Must provide at least one of document_ids, folder_ids, or query.")
+        if not _allow_no_source and not any(
+            (document_ids, folder_ids, document_paths, folder_paths, query)
+        ):
+            raise ValueError(
+                "Must provide at least one of document_ids, folder_ids, "
+                "document_paths, folder_paths, or query."
+            )
         if query and not query_language:
             raise ValueError("query_language must be specified when query is provided.")
 
@@ -201,6 +210,8 @@ class OpenDMAReader(BaseReader):
         self.repository_id = repository_id
         self.document_ids = document_ids
         self.folder_ids = folder_ids
+        self.document_paths = document_paths
+        self.folder_paths = folder_paths
         self.recursive = recursive
         self.query = query
         self.query_language = query_language
@@ -441,8 +452,8 @@ class OpenDMAReader(BaseReader):
         return self._documents_from_extractor(content_bytes, mime_type, metadata, file_name)
 
     def _iter_opendma_documents(self, session: Any) -> Iterable[Any]:
-        yield from self._load_from_document_ids(session)
-        yield from self._load_from_folder_ids(session)
+        yield from self._load_from_document_sources(session)
+        yield from self._load_from_folder_sources(session)
         yield from self._load_from_query(session)
         yield from self._load_extra_objects(session)
 
@@ -450,8 +461,8 @@ class OpenDMAReader(BaseReader):
         """Load additional OpenDMA objects for subclasses."""
         return ()
 
-    def _load_from_document_ids(self, session: Any) -> Generator[Any, None, None]:
-        if not self.document_ids:
+    def _load_from_document_sources(self, session: Any) -> Generator[Any, None, None]:
+        if not self.document_ids and not self.document_paths:
             return
 
         try:
@@ -461,16 +472,23 @@ class OpenDMAReader(BaseReader):
 
         repo_id = OdmaId(self.repository_id)
 
-        for document_id in self.document_ids:
-            try:
-                obj = session.get_object(repo_id, OdmaId(document_id), None)
-                if isinstance(obj, OdmaDocument):
-                    yield obj
-            except Exception as exc:
-                self._handle_error(f"Failed to resolve OpenDMA document {document_id}", exc)
+        for by_path, sources in ((False, self.document_ids), (True, self.document_paths)):
+            for source in sources or []:
+                label = f"path {source!r}" if by_path else source
+                try:
+                    if by_path:
+                        obj = session.get_object_by_path(repo_id, source, None)
+                    else:
+                        obj = session.get_object(repo_id, OdmaId(source), None)
+                    if isinstance(obj, OdmaDocument):
+                        yield obj
+                    elif by_path:
+                        raise TypeError(f"OpenDMA path {source!r} is not a document")
+                except Exception as exc:
+                    self._handle_error(f"Failed to resolve OpenDMA document {label}", exc)
 
-    def _load_from_folder_ids(self, session: Any) -> Generator[Any, None, None]:
-        if not self.folder_ids:
+    def _load_from_folder_sources(self, session: Any) -> Generator[Any, None, None]:
+        if not self.folder_ids and not self.folder_paths:
             return
 
         try:
@@ -480,13 +498,20 @@ class OpenDMAReader(BaseReader):
 
         repo_id = OdmaId(self.repository_id)
 
-        for folder_id in self.folder_ids:
-            try:
-                obj = session.get_object(repo_id, OdmaId(folder_id), None)
-                if isinstance(obj, OdmaFolder):
-                    yield from self._iter_folder_documents(obj)
-            except Exception as exc:
-                self._handle_error(f"Failed to resolve OpenDMA folder {folder_id}", exc)
+        for by_path, sources in ((False, self.folder_ids), (True, self.folder_paths)):
+            for source in sources or []:
+                label = f"path {source!r}" if by_path else source
+                try:
+                    if by_path:
+                        obj = session.get_object_by_path(repo_id, source, None)
+                    else:
+                        obj = session.get_object(repo_id, OdmaId(source), None)
+                    if isinstance(obj, OdmaFolder):
+                        yield from self._iter_folder_documents(obj)
+                    elif by_path:
+                        raise TypeError(f"OpenDMA path {source!r} is not a folder")
+                except Exception as exc:
+                    self._handle_error(f"Failed to resolve OpenDMA folder {label}", exc)
 
     def _iter_folder_documents(self, folder: Any) -> Generator[Any, None, None]:
         try:
@@ -658,6 +683,8 @@ class AlfrescoReader(OpenDMAReader):
         access_token: str | None = None,
         token_provider: Callable[[bool], str] | None = None,
         correlation_id: str | None = None,
+        document_paths: list[str] | None = None,
+        folder_paths: list[str] | None = None,
     ) -> None:
         """Initialise the Alfresco reader.
 
@@ -672,6 +699,8 @@ class AlfrescoReader(OpenDMAReader):
             repository_id: OpenDMA repository ID. Defaults to ``"Alfresco"``.
             document_ids: Optional document IDs to load.
             folder_ids: Optional folder IDs to load documents from.
+            document_paths: Optional repository paths of documents to read.
+            folder_paths: Optional repository paths of folders to read.
             recursive: Whether folder loading should include subfolders.
             query: Optional Alfresco query.
             query_language: Query language for ``query``. Defaults to
@@ -693,9 +722,10 @@ class AlfrescoReader(OpenDMAReader):
             for site in sites:
                 self._validate_site_name(site)
 
-        if not document_ids and not folder_ids and not query and not sites:
+        if not any((document_ids, folder_ids, document_paths, folder_paths, query, sites)):
             raise ValueError(
-                "Must provide at least one of document_ids, folder_ids, query, or sites."
+                "Must provide at least one of document_ids, folder_ids, "
+                "document_paths, folder_paths, query, or sites."
             )
 
         super().__init__(
@@ -708,6 +738,8 @@ class AlfrescoReader(OpenDMAReader):
             repository_id=repository_id,
             document_ids=document_ids,
             folder_ids=folder_ids,
+            document_paths=document_paths,
+            folder_paths=folder_paths,
             recursive=recursive,
             query=query,
             query_language=query_language,

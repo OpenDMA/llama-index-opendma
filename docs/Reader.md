@@ -178,6 +178,28 @@ reader = OpenDMAReader(
 )
 ```
 
+### Read by repository path
+
+`OpenDMAReader` and `AlfrescoReader` accept `document_paths` and `folder_paths`.
+You can use paths on their own or combine them with IDs.
+
+```python
+reader = OpenDMAReader(
+    endpoint="https://ecm.example.com/opendma",
+    repository_id="my-repository",
+    document_paths=["/Finance/Quarterly Report.txt"],
+    folder_paths=["/Finance/Policies"],
+    recursive=True,
+)
+documents = reader.load_data()
+```
+
+`recursive` applies to folders selected by ID or path. The repository interprets
+each path, so pass it as written, including spaces, without URL encoding it.
+Path lookup requires an OpenDMA REST service advertising version 0.9 or later
+and a repository that supports the requested path. Output metadata uses the
+resolved document ID. Lookup failures use the reader's usual error handling.
+
 ## Content States
 
 Content state is stored in `document.metadata["content_state"]`:
